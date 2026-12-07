@@ -161,9 +161,6 @@ their proportions relative to each other and the pair is always fully visible
 inside the box — resizing or dragging the window divider just makes them
 bigger or smaller.
 
-`smile_mag_day.py` is a separate command-line helper that lists and
-downloads individual MAG products.
-
 ## Data sources and status lights
 
 The top bar shows two archives side by side, separated by a vertical rule.

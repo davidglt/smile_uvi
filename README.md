@@ -3,10 +3,11 @@
 # SMILE UVI – Daily Sampler
 
 A desktop GUI tool that downloads daily Ultra-Violet Imager (UVI) quick-look
-PNG frames from the ESA SMILE mission archive, renders annotated frames,
-and produces a short MP4 video for quick visual inspection.
+PNG frames from the ESA SMILE mission archive, stacks them with the MAG
+magnetometer daily plot, and produces a short MP4 video for quick visual
+inspection.
 
-**Version:** 1.1
+**Version:** 1.10
 
 ## Features
 
@@ -15,14 +16,28 @@ and produces a short MP4 video for quick visual inspection.
 - **Download** one representative PNG per time slot (configurable count),
   with automatic HTTP retry and PNG integrity validation (magic-byte check
   plus Pillow `verify()`).
-- **Render** annotated frames (slot time range, observation timestamp,
-  filename).
+- **Render** legend-free frames: the UVI image on top and the full-day MAG
+  (magnetometer) quick-look directly below it, both at the **same width**,
+  separated by a 5 px black gap. The only drawing on top of the MAG plot is
+  the yellow vertical cursor (locked to the plot's x-axis and advancing in
+  sync with the video) plus one tick per calibrated hour.
 - **Create** an MP4 video from the rendered frames via OpenCV
   (`cv2.VideoWriter`, `mp4v` codec) — no external codec binary required.
 - **Play** the resulting video in a built-in OpenCV-based player
-  (`cv2.VideoCapture`) with seek bar, Play/Pause, Stop, and frame-skip
-  (±5) controls.
+  (`cv2.VideoCapture`) with **no captions of its own**: the UVI image and the
+  MAG plot of each frame are shown in two separate canvases, with the seek
+  bar and Stop/Play/±5 buttons between them, all inside one bordered box.
+  One shared scale is applied to both canvases, so their proportions are
+  kept, both stay fully visible, and the box never crops its content while
+  adapting to the window size.
 - **Catalogue** all previously generated videos with bulk delete.
+- **Choose the data source** from the top bar: the **ESA TAP server** on the
+  left and the **CNSA / NSSDC archive** (`https://smile.nssdc.ac.cn`, the
+  Chinese SMILE mirror publishing the same quick-look products) on the
+  right, separated by a vertical rule. Each side has its own traffic light,
+  clickable URL, **Check** button, and a **Manual** / **Every 60 s**
+  auto-check dropdown; the radio button on each side selects the archive
+  used for queries and downloads.
 - **About** dialog showing version, author, license, and a button to open
   the LICENSE file.
 
@@ -75,11 +90,15 @@ python smile_uvi.py
 1. Set the **Date**, **Number of frames**, **Video FPS**, and optional
    **Filename prefix** in the right-hand panel.
 2. Click **Download** to query the archive, fetch the PNGs, and render
-   the annotated frames.
-3. Click **Create Video** to encode the frames into an MP4.
-4. The video loads automatically into the player on the left.
-   Use the seek bar, Play/Pause, and frame-skip buttons to navigate.
-5. The **Video Catalog** lists all previously generated MP4s.
+   the frames (UVI image + MAG plot, plus `frame_meta.json`).
+3. Click **Create Video** to encode the frames into an MP4; the layout file
+   is copied next to it as `<video>.json`.
+4. **Refresh** rescans the catalog and **Delete** removes the checked
+   videos; all four buttons sit on one row.
+5. The video loads automatically into the player on the left: UVI image on
+   top, seek bar and Stop/Play/±5 buttons in the middle, MAG plot below — all
+   inside a bordered box that rescales both images when the window changes.
+6. The **Video Catalog** lists all previously generated MP4s.
    Check boxes and click **Delete** to remove them.
 
 All data is stored under a local `data/` directory:
@@ -88,10 +107,105 @@ All data is stored under a local `data/` directory:
 data/
 └── YYYYMMDD/
     ├── originals/          # downloaded PNGs
-    ├── frames_Nsamples/    # rendered annotated frames
+    ├── frames_Nsamples/    # rendered frames + frame_meta.json
     ├── manifest_Nsamples.csv
     └── smile_uvi_YYYYMMDD_Nsamples_Ffps.mp4
 ```
+
+## MAG (magnetometer) band
+
+When frames are rendered, the app also queries MAG products overlapping the
+selected day (ESA TAP `smile.v_data_file_latest`, or the NSSDC quick-look
+API when the CNSA source is selected). Only **one MAG image is downloaded
+per day**: the full-day quick-look, i.e. the product with the widest
+coverage window (e.g. `SMILE_MAG_QL_24H_YYYYMMDD_V01.png`), chosen by
+`pick_mag_daily_product()`.
+
+The frame layout is computed by `plan_layout()` from the **real aspect ratios**
+of the downloaded images (UVI quick-look is 512×512, the MAG 24 h plot is
+4000×2000). It picks one width and derives both heights from the aspect
+ratios, so the UVI image and the MAG plot are drawn **exactly the same width**
+and neither is stretched or cropped. There are no caption bands any more: the
+frame is `width × (uvi_height + FRAME_GAP + mag_height)` with `FRAME_GAP = 5`,
+i.e. 1596×2399 for that pair, with a 5 px black separator between the two
+images and nothing else.
+
+A **yellow vertical cursor** advances across the graph as the video plays. It
+is locked to the plot's own time axis, not to the PNG edges:
+`gridline_columns()` finds the light-grey vertical gridlines inside the first
+panel, and `axis_calibration()` turns them into the pixel↔time mapping — on
+the NSSDC 24 h plot it finds 9 gridlines at columns 500, 887, 1275, 1663,
+2050, 2438, 2825, 3213, 3600, i.e. 8 intervals of 387.5 px = **3 h each**,
+24 h in total, matching the printed hour labels 00:00 … 00:00. A small yellow
+tick is drawn at every calibrated gridline so the axis can be checked against
+the printed labels; if the gridlines cannot be detected it falls back to the
+panel spines or the image edges. `mag_cursor_fraction()` maps the middle of
+each UVI slot onto that axis, so the cursor lands on the hour it represents.
+
+There are no captions in the frames or in the player: each image carries its
+own header (the UVI PNG its observation time and SC position, the MAG plot its
+coverage window). The download writes the frame geometry to
+`frames_NNsamples/frame_meta.json` — width, `uvi_height`, `split`
+(`uvi_height + FRAME_GAP`), `mag_height`, `height` — and `create_video()`
+copies it next to the MP4 as `<video>.json`, which is what lets the player cut
+each decoded frame exactly between the two images (`_load_frame_split()`). A
+video without that file falls back to splitting the frame in half. A MAG query
+or image failure never blocks rendering: the frame shows "No MAG data" or
+"MAG image unavailable".
+
+`_show_frame()` fits the whole frame into the bordered `stage` box: it takes
+the box width and its height minus the controls, computes one scale factor
+`min(box_w / frame_w, box_h / frame_h)`, and resizes both halves with it. The
+canvases are then sized to those scaled dimensions, so the two images keep
+their proportions relative to each other and the pair is always fully visible
+inside the box — resizing or dragging the window divider just makes them
+bigger or smaller.
+
+`smile_mag_day.py` is a separate command-line helper that lists and
+downloads individual MAG products.
+
+## Data sources and status lights
+
+The top bar shows two archives side by side, separated by a vertical rule.
+Each one has a radio button (picks the archive used for queries and
+downloads), a traffic light, its URL as a clickable link, a **Check**
+button, and a mode dropdown:
+
+| Side | Archive | Probed endpoint |
+|---|---|---|
+| Left | ESA TAP server (`https://emds.esac.esa.int/service/tap`) | `/tap/capabilities`, `/tap/tables`, and a 1-row `/tap/sync` query |
+| Right | CNSA / NSSDC SMILE archive (`https://smile.nssdc.ac.cn`) | `POST /product/smile/quicklook/image/list.htm` with `limit=1` |
+
+| Bulb | Meaning |
+|---|---|
+| Green | Service answers (NSSDC also reports how many products it indexes) |
+| Red — DOWN | Network error, or HTTP 5xx; HTTP 503 is reported as "server down or in maintenance" |
+| Red — ROUTES CHANGED | The host replies but the endpoints return 404/405/410, i.e. the query paths moved |
+| Amber | A probe is in progress |
+
+Both probes run 300 ms after start-up, and again whenever a download or
+query fails. **Check** runs an immediate probe for that archive; the
+dropdown on its right picks how often it repeats:
+
+| Mode | Behaviour |
+|---|---|
+| Manual (default) | No automatic repeats — only start-up, a failed query, or the **Check** button |
+| Every 60 s | Automatic probe each 60 s (`MODE_INTERVALS_MS`) |
+
+The probes use their own 15 s timeout and no retry policy, so a down
+server is reported quickly instead of waiting for the download session's
+retries.
+
+### NSSDC quick-look API
+
+With **CNSA / NSSDC archive** selected, products come from
+`POST /product/smile/quicklook/image/list.htm` (form fields `instrument`,
+`start_time`, `end_time`, `start`, `limit`, `order`, `type`), paginated by
+`NSSDC_PAGE_LIMIT`. The records (`file_name`, `file_path`, `data_time`,
+`file_version`, `quick_type`) are normalised to the TAP field names, and
+the PNGs are fetched directly from `https://smile.nssdc.ac.cn/quicklook/<file_path>`.
+For MAG quick-look files, which only carry a start time, the coverage end
+is synthesised from `quick_type` (2 h for `02H`, 24 h for `24H`).
 
 ## Architecture
 

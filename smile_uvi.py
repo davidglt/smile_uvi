@@ -8,6 +8,7 @@
 
 import csv
 import io
+import json
 import shutil
 import sys
 import threading
@@ -17,6 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import cv2
+import numpy as np
 import requests
 import tkinter as tk
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
@@ -29,9 +31,50 @@ from smile_sampling import DAY_SECONDS, parse_timestamp, select_samples
 
 BASE_URL = "https://emds.esac.esa.int/service"
 TABLE = "smile.v_ql_data_file_latest"
+MAG_TABLE = "smile.v_data_file_latest"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_RECORDS = 100000
-__version__ = "1.1"
+FRAME_GAP = 5
+MAG_AXIS_SPINE_FRACTION = 0.5
+MAG_AXIS_HOURS_PER_TICK = 3.0
+__version__ = "1.10"
+
+# TAP service health probe
+TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
+TAP_PROBE_QUERY = (
+    "/tap/sync?REQUEST=doQuery&LANG=ADQL&FORMAT=csv"
+    "&QUERY=SELECT+TOP+1+instrument_name+FROM+smile.v_data_file_latest"
+)
+TAP_PROBE_TIMEOUT = 15
+TAP_LINK_URL = BASE_URL + "/tap"
+
+# NSSDC (Chinese space agency, CAS) SMILE quick-look mirror
+NSSDC_BASE_URL = "https://smile.nssdc.ac.cn"
+NSSDC_LIST_URL = NSSDC_BASE_URL + "/product/smile/quicklook/image/list.htm"
+NSSDC_IMAGE_URL = NSSDC_BASE_URL + "/quicklook/"
+NSSDC_PAGE_LIMIT = 500
+
+# Data sources selectable in the top bar
+SOURCE_ESA = "esa"
+SOURCE_CNSA = "cnsa"
+DEFAULT_SOURCE = SOURCE_ESA
+SOURCE_LABELS = {
+    SOURCE_ESA: "ESA TAP server",
+    SOURCE_CNSA: "CNSA / NSSDC archive",
+}
+
+# Auto-check modes for the status light
+MODE_MANUAL = "manual"
+MODE_60S = "every60"
+MODE_LABELS = {
+    MODE_MANUAL: "Manual",
+    MODE_60S: "Every 60 s",
+}
+MODE_INTERVALS_MS = {
+    MODE_MANUAL: None,
+    MODE_60S: 60000,
+}
+DEFAULT_MODE = MODE_MANUAL
 
 
 def adql_string(value):
@@ -52,6 +95,89 @@ def make_session():
     session.mount("https://", HTTPAdapter(max_retries=retry))
     session.headers["User-Agent"] = "smile-uvi-daily-sampler/1.0"
     return session
+
+
+def check_tap_status(timeout=TAP_PROBE_TIMEOUT):
+    """Probe the ESA TAP service and report its health.
+
+    Returns a tuple ``(state, detail)`` where *state* is one of:
+
+    - ``"ok"``    -> the service answers queries,
+    - ``"down"``  -> unreachable, or in maintenance (5xx),
+    - ``"moved"`` -> reachable but the TAP routes are gone (4xx).
+
+    *detail* is a human readable one-liner with the HTTP code or error.
+    """
+    headers = {"User-Agent": "smile-uvi-daily-sampler/1.0"}
+    urls = [BASE_URL + path for path in TAP_PROBE_PATHS]
+    urls.append(BASE_URL + TAP_PROBE_QUERY)
+    last_detail = "no response"
+
+    for url in urls:
+        try:
+            response = requests.get(
+                url, timeout=timeout, headers=headers,
+            )
+        except requests.RequestException as exc:
+            last_detail = f"{type(exc).__name__}: {exc}"
+            continue
+
+        code = response.status_code
+        if code < 400:
+            return "ok", f"HTTP {code}"
+        if code in (500, 502, 503, 504):
+            last_detail = f"HTTP {code}"
+            continue
+        if code in (404, 405, 410):
+            last_detail = f"HTTP {code}"
+            return "moved", last_detail
+        last_detail = f"HTTP {code}"
+
+    if last_detail.startswith("HTTP 503"):
+        return "down", "HTTP 503 - server down or in maintenance"
+    if last_detail.startswith("HTTP 5"):
+        return "down", last_detail + " - server error"
+    return "down", last_detail
+
+
+def check_nssdc_status(timeout=TAP_PROBE_TIMEOUT):
+    """Probe the NSSDC (CAS) SMILE quick-look service.
+
+    Returns ``(state, detail)`` using the same vocabulary as
+    :func:`check_tap_status`.
+    """
+    headers = {"User-Agent": "smile-uvi-daily-sampler/1.0"}
+    try:
+        response = requests.post(
+            NSSDC_LIST_URL,
+            data={
+                "group": "5", "limit": "1", "start": "0",
+                "order": "data_time", "type": "DESC",
+            },
+            timeout=timeout,
+            headers=headers,
+        )
+    except requests.RequestException as exc:
+        return "down", f"{type(exc).__name__}: {exc}"
+
+    code = response.status_code
+    if code >= 400:
+        if code in (404, 405, 410):
+            return "moved", f"HTTP {code} - endpoints changed"
+        if code in (500, 502, 503, 504):
+            return "down", f"HTTP {code} - server error"
+        return "down", f"HTTP {code}"
+
+    try:
+        payload = response.json()
+    except ValueError:
+        return "down", "HTTP 200 - invalid JSON response"
+
+    if not payload.get("success", False):
+        return "down", f"service error code {payload.get('errorCode')}"
+
+    total = (payload.get("page") or {}).get("total")
+    return "ok", f"HTTP 200 - {total} products indexed"
 
 
 def valid_png(path):
@@ -79,7 +205,8 @@ def get_font(size):
     return ImageFont.load_default()
 
 
-def draw_fitted_text(draw, position, text, font, max_width):
+def draw_fitted_text(draw, position, text, font, max_width,
+                     fill="white"):
     """Draw *text* at *position*, truncating with '...' if it exceeds *max_width*."""
     if draw.textbbox((0, 0), text, font=font)[2] > max_width:
         while text and (
@@ -89,7 +216,151 @@ def draw_fitted_text(draw, position, text, font, max_width):
             text = text[:-1]
         text += "..."
 
-    draw.text(position, text, fill="white", font=font)
+    draw.text(position, text, fill=fill, font=font)
+
+
+def gridline_columns(array):
+    """Return the vertical gridline columns of a MAG quick-look plot.
+
+    The gridlines are the light-grey vertical lines inside the panels; they
+    mark the hour labels of the x axis, so they are the real calibration
+    between pixels and time. Returns an empty list when none are found.
+    """
+    height, width = array.shape[:2]
+    maximum = array.max(axis=2)
+    minimum = array.min(axis=2)
+    grey = (maximum >= 180) & (maximum <= 235) & ((maximum - minimum) < 25)
+
+    # Rows inside the first panel: between its top and bottom spines.
+    dark = array.max(axis=2) < 130
+    long_rows = np.flatnonzero(dark.sum(axis=1) > width * 0.7)
+    groups = []
+    if long_rows.size:
+        current = [int(long_rows[0])]
+        for row in long_rows[1:]:
+            row = int(row)
+            if row - current[-1] <= 3:
+                current.append(row)
+            else:
+                groups.append(current)
+                current = [row]
+        groups.append(current)
+    if len(groups) >= 2:
+        top = groups[0][-1] + 5
+        bottom = groups[1][0] - 5
+    else:
+        top, bottom = 0, height - 1
+    if bottom - top < 10:
+        return []
+
+    counts = grey[top:bottom, :].sum(axis=0)
+    columns = np.flatnonzero(counts >= (bottom - top) * 0.55)
+    if columns.size < 3:
+        return []
+
+    groups = []
+    current = [int(columns[0])]
+    for column in columns[1:]:
+        column = int(column)
+        if column - current[-1] <= 3:
+            current.append(column)
+        else:
+            groups.append(current)
+            current = [column]
+    groups.append(current)
+    return [int(round(np.mean(group))) for group in groups]
+
+
+def axis_calibration(image):
+    """Calibrate the MAG plot x axis in pixels, from its own gridlines.
+
+    Returns a dict with ``left``/``right`` (the columns for the product's
+    begin and end times), ``ticks``, ``step_hours`` and ``method``. The
+    gridline method is preferred because it matches the printed hour labels;
+    panel spines and image edges are only fallbacks.
+    """
+    array = np.asarray(image.convert("RGB"))
+    height, width = array.shape[:2]
+
+    lines = gridline_columns(array)
+    if len(lines) >= 3:
+        spacings = np.diff(lines)
+        step = float(np.median(spacings))
+        if step > 0 and max(spacings) - min(spacings) <= step * 0.25:
+            hours_per_interval = MAG_AXIS_HOURS_PER_TICK
+            return {
+                "left": lines[0],
+                "right": lines[-1],
+                "ticks": len(lines),
+                "step_hours": hours_per_interval,
+                "method": "gridlines",
+            }
+
+    dark = array.max(axis=2) < 130
+    counts = dark.sum(axis=0)
+    columns = np.flatnonzero(counts >= height * MAG_AXIS_SPINE_FRACTION)
+    if columns.size >= 2:
+        left, right = int(columns[0]), int(columns[-1])
+        if right - left >= width // 4:
+            return {
+                "left": left, "right": right, "ticks": 0,
+                "step_hours": None, "method": "spines",
+            }
+
+    return {
+        "left": 0, "right": width - 1, "ticks": 0,
+        "step_hours": None, "method": "edges",
+    }
+
+
+_AXIS_CACHE = {}
+
+
+def mag_axis_calibration_cached(path):
+    """Cache :func:`axis_calibration` per file so each plot is scanned once."""
+    try:
+        key = (str(path), path.stat().st_mtime_ns)
+    except OSError:
+        key = (str(path), 0)
+
+    calibration = _AXIS_CACHE.get(key)
+    if calibration is None:
+        with Image.open(path) as image:
+            calibration = axis_calibration(image)
+        _AXIS_CACHE[key] = calibration
+    return calibration
+
+
+def plan_layout(uvi_sizes, mag_size, max_images_height=2400,
+                max_width=1600):
+    """Compute a frame size where UVI and MAG share one width.
+
+    Both images are drawn at exactly ``width`` pixels, with their own aspect
+    ratio (no stretching), separated by *FRAME_GAP* black pixels, so their
+    combined height stays under *max_images_height*.
+    """
+    uvi_aspect = max(
+        (height / width for width, height in uvi_sizes), default=1.0
+    )
+    mag_aspect = (
+        mag_size[1] / mag_size[0] if mag_size and mag_size[0] else 0.5
+    )
+    width = min(
+        max_width,
+        int((max_images_height - FRAME_GAP) / (uvi_aspect + mag_aspect)),
+    )
+    width = max(480, width)
+    uvi_height = int(round(width * uvi_aspect))
+    mag_height = int(round(width * mag_aspect))
+    return {
+        "width": width,
+        "uvi_height": uvi_height,
+        "mag_height": mag_height,
+        "height": uvi_height + FRAME_GAP + mag_height,
+    }
+
+
+FRAME_META_FILENAME = "frame_meta.json"
 
 
 def _on_mousewheel(event, widget):
@@ -209,6 +480,213 @@ class SmileUviData:
         """Select one product per time slot from the product list."""
         return select_samples(products, start, sample_count, prefix)
 
+    def query_mag_products(self, session, start, end) -> list:
+        """Query the TAP service for MAG products overlapping a range."""
+        start_text = start.strftime("%Y-%m-%dT%H:%M:%S")
+        end_text = end.strftime("%Y-%m-%dT%H:%M:%S")
+
+        query = f"""
+            SELECT
+                filepath, filename, begin_time, end_time,
+                processing_level_name, item_version, filesize
+            FROM {MAG_TABLE}
+            WHERE instrument_name = 'MAG'
+              AND begin_time < {adql_string(end_text)}
+              AND end_time > {adql_string(start_text)}
+            ORDER BY begin_time ASC, filename ASC
+        """
+
+        response = session.get(
+            f"{BASE_URL}/tap/sync",
+            params={
+                "REQUEST": "doQuery",
+                "LANG": "ADQL",
+                "FORMAT": "csv",
+                "MAXREC": MAX_RECORDS,
+                "QUERY": query,
+            },
+            timeout=(30, 180),
+        )
+        response.raise_for_status()
+
+        reader = csv.DictReader(
+            io.StringIO(response.text.lstrip("\ufeff"))
+        )
+        required = {
+            "filename", "filepath", "begin_time", "end_time",
+            "processing_level_name",
+        }
+
+        if not required.issubset(reader.fieldnames or []):
+            raise RuntimeError(
+                "Unexpected MAG TAP response:\n" + response.text[:1500]
+            )
+
+        products = list(reader)
+        if len(products) >= MAX_RECORDS:
+            raise RuntimeError(
+                "Possible MAG TAP result truncation. Refine the query."
+            )
+
+        return products
+
+    @staticmethod
+    def nssdc_product(record) -> dict:
+        """Normalise an NSSDC quick-look record to the TAP field names."""
+        file_path = (record.get("file_path") or "").lstrip("/")
+        begin_text = record.get("data_time") or ""
+        quick_type = (record.get("quick_type") or "").strip()
+
+        end_text = begin_text
+        try:
+            begin = parse_timestamp(begin_text)
+        except ValueError:
+            begin = None
+        if begin is not None:
+            span = 24 if quick_type == "24H" else 2
+            end_text = (
+                begin + timedelta(hours=span)
+            ).strftime("%Y-%m-%d %H:%M:%S")
+
+        return {
+            "filename": record.get("file_name") or "",
+            "filepath": file_path,
+            "begin_time": begin_text,
+            "end_time": end_text,
+            "item_version": record.get("file_version") or "",
+            "processing_level_name": quick_type,
+            "download_url": NSSDC_IMAGE_URL + file_path,
+            "source": SOURCE_CNSA,
+        }
+
+    def query_nssdc_products(self, session, start, end,
+                             instrument="UVI") -> list:
+        """Query the NSSDC quick-look service for *instrument* products."""
+        products = []
+        offset = 0
+
+        while True:
+            response = session.post(
+                NSSDC_LIST_URL,
+                data={
+                    "group": "5",
+                    "limit": str(NSSDC_PAGE_LIMIT),
+                    "start": str(offset),
+                    "order": "data_time",
+                    "type": "ASC",
+                    "instrument": instrument,
+                    "start_time": start.strftime("%Y-%m-%d %H:%M:%S"),
+                    "end_time": end.strftime("%Y-%m-%d %H:%M:%S"),
+                },
+                timeout=(30, 180),
+            )
+            response.raise_for_status()
+
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise RuntimeError(
+                    "Unexpected NSSDC response:\n"
+                    + response.text[:1500]
+                ) from exc
+
+            if not payload.get("success", True):
+                raise RuntimeError(
+                    f"NSSDC service error code "
+                    f"{payload.get('errorCode')}"
+                )
+
+            page = payload.get("page") or {}
+            records = page.get("records") or []
+            products.extend(self.nssdc_product(r) for r in records)
+
+            total = int(page.get("total") or 0)
+            offset += len(records)
+            if not records or offset >= total:
+                break
+            if len(products) >= MAX_RECORDS:
+                raise RuntimeError(
+                    "Possible NSSDC result truncation. Refine the query."
+                )
+
+        products.sort(key=lambda p: (p["begin_time"], p["filename"]))
+        return products
+
+    def select_mag_products(
+        self, mag_products, start, sample_count
+    ) -> dict:
+        """Map every time slot to the MAG products covering it.
+
+        A MAG product usually spans many slots, so a slot may receive
+        several products and a product may appear in many slots.
+        """
+        selected = {}
+        slot_seconds = DAY_SECONDS / sample_count
+
+        for product in mag_products:
+            try:
+                begin = parse_timestamp(product["begin_time"])
+                end = parse_timestamp(product["end_time"])
+            except ValueError:
+                continue
+
+            first_slot = int((begin - start).total_seconds() // slot_seconds)
+            # A product ending exactly on a slot boundary does not
+            # cover the next slot.
+            last_slot = int(
+                -(-(end - start).total_seconds() // slot_seconds)
+            ) - 1
+            first_slot = max(0, min(first_slot, sample_count - 1))
+            last_slot = max(0, min(last_slot, sample_count - 1))
+
+            for slot in range(first_slot, last_slot + 1):
+                selected.setdefault(slot, []).append(product)
+
+        for products in selected.values():
+            products.sort(key=lambda p: p["begin_time"])
+
+        return selected
+
+    @staticmethod
+    def pick_mag_daily_product(mag_products):
+        """Return the MAG product with the widest window (full-day plot).
+
+        This is the only MAG image downloaded for the video: one 24 h
+        quick-look per day, with a cursor advancing over it.
+        """
+        best = None
+        best_span = 0.0
+
+        for product in mag_products:
+            try:
+                begin = parse_timestamp(product["begin_time"])
+                end = parse_timestamp(product["end_time"])
+            except (ValueError, KeyError):
+                continue
+            span = (end - begin).total_seconds()
+            if span > best_span:
+                best, best_span = product, span
+
+        return best
+
+    @staticmethod
+    def mag_cursor_fraction(product, slot_start, slot_end):
+        """Where the slot sits along *product*'s window, as 0..1."""
+        if product is None:
+            return None
+        try:
+            begin = parse_timestamp(product["begin_time"])
+            end = parse_timestamp(product["end_time"])
+        except (ValueError, KeyError):
+            return None
+
+        span = (end - begin).total_seconds()
+        if span <= 0:
+            return None
+        middle = slot_start + (slot_end - slot_start) / 2
+        fraction = (middle - begin).total_seconds() / span
+        return min(1.0, max(0.0, fraction))
+
     def download_product(
         self, session, product, originals_dir
     ) -> Path:
@@ -234,15 +712,19 @@ class SmileUviData:
               AND filename = {adql_string(filename)}
         """
 
+        direct_url = product.get("download_url")
+        if direct_url:
+            url, params = direct_url, None
+        else:
+            url = f"{BASE_URL}/data"
+            params = {"retrieval_type": "PRODUCT", "QUERY": query}
+
         temporary = destination.with_name(destination.name + ".part")
 
         try:
             with session.get(
-                f"{BASE_URL}/data",
-                params={
-                    "retrieval_type": "PRODUCT",
-                    "QUERY": query,
-                },
+                url,
+                params=params,
                 stream=True,
                 timeout=(30, 300),
             ) as response:
@@ -288,11 +770,17 @@ class SmileUviData:
         slot_start,
         slot_end,
         product,
-        size,
+        layout,
+        mag_products=None,
+        mag_product=None,
+        mag_image=None,
+        cursor_fraction=None,
     ) -> None:
-        """Render a single frame with image and metadata overlay."""
-        width, height = size
-        footer_height = 110
+        """Render a frame: UVI image and MAG plot stacked, no overlay."""
+        width = layout["width"]
+        uvi_height = layout["uvi_height"]
+        mag_top = uvi_height + FRAME_GAP
+        size = (width, layout["height"])
         frame = Image.new("RGB", size, "black")
 
         if source is not None:
@@ -305,7 +793,7 @@ class SmileUviData:
 
                 fitted = ImageOps.contain(
                     background.convert("RGB"),
-                    (width, height - footer_height),
+                    (width, uvi_height),
                     Image.Resampling.LANCZOS,
                 )
 
@@ -313,8 +801,7 @@ class SmileUviData:
                 fitted,
                 (
                     (width - fitted.width) // 2,
-                    (height - footer_height
-                     - fitted.height) // 2,
+                    (uvi_height - fitted.height) // 2,
                 ),
             )
 
@@ -322,37 +809,17 @@ class SmileUviData:
 
         if source is None:
             draw.text(
-                (width // 2, (height - footer_height) // 2),
+                (width // 2, uvi_height // 2),
                 "NO DATA",
                 fill="white",
                 font=get_font(44),
                 anchor="mm",
             )
 
-        label = (
-            f'{slot_start.strftime("%Y-%m-%d")} UTC | '
-            f'{slot_start.strftime("%H:%M:%S")} - '
-            f'{slot_end.strftime("%H:%M:%S")}'
-        )
-        draw_fitted_text(
-            draw, (15, height - 100), label,
-            get_font(24), width - 30,
-        )
-
-        observation = (
-            f'Observation: {product["begin_time"]}'
-            if product
-            else "No observation available in this time slot"
-        )
-        draw_fitted_text(
-            draw, (15, height - 65), observation,
-            get_font(20), width - 30,
-        )
-
-        filename = product["filename"] if product else ""
-        draw_fitted_text(
-            draw, (15, height - 33), filename,
-            get_font(18), width - 30,
+        self._draw_mag_info(
+            frame, draw, width, mag_top, layout["mag_height"],
+            mag_products or [], mag_product, mag_image,
+            cursor_fraction,
         )
 
         temporary = destination.with_name(
@@ -365,6 +832,91 @@ class SmileUviData:
             temporary.replace(destination)
         finally:
             temporary.unlink(missing_ok=True)
+
+    def _draw_mag_info(self, frame, draw, width, mag_top, mag_height,
+                       mag_products, mag_product=None, mag_image=None,
+                       cursor_fraction=None) -> None:
+        """Draw the MAG plot at video width with the calibrated cursor."""
+        thumb_y = mag_top
+        thumb_h = mag_height
+
+        if not mag_products:
+            draw.text(
+                (width // 2, thumb_y + thumb_h // 2),
+                "No MAG data",
+                fill=(255, 200, 120),
+                font=get_font(22),
+                anchor="mm",
+            )
+            return
+
+        chosen = mag_product or mag_products[0]
+        begin = end = None
+        try:
+            begin = parse_timestamp(chosen["begin_time"])
+            end = parse_timestamp(chosen["end_time"])
+        except (ValueError, KeyError):
+            pass
+        span_seconds = (
+            (end - begin).total_seconds()
+            if begin is not None and end is not None else 0.0
+        )
+
+        if mag_image is None or not valid_png(mag_image):
+            draw.text(
+                (width // 2, thumb_y + thumb_h // 2),
+                "MAG image unavailable",
+                fill=(255, 200, 120),
+                font=get_font(18),
+                anchor="mm",
+            )
+            return
+
+        calibration = mag_axis_calibration_cached(mag_image)
+
+        with Image.open(mag_image) as image:
+            rgb = image.convert("RGB")
+
+        thumbnail = ImageOps.contain(
+            rgb, (width, thumb_h), Image.Resampling.LANCZOS,
+        )
+        box_x = (width - thumbnail.width) // 2
+        box_y = thumb_y + (thumb_h - thumbnail.height) // 2
+        frame.paste(thumbnail, (box_x, box_y))
+        scale = thumbnail.width / max(1, rgb.width)
+
+        pixel_span = max(1, calibration["right"] - calibration["left"])
+
+        # Mark the calibrated hour gridlines so the axis can be checked.
+        if calibration["ticks"] >= 3:
+            for index in range(calibration["ticks"]):
+                column = (
+                    calibration["left"]
+                    + index * pixel_span / (calibration["ticks"] - 1)
+                )
+                tick_x = int(box_x + column * scale)
+                draw.line(
+                    [(tick_x, box_y + 2), (tick_x, box_y + 10)],
+                    fill=(255, 235, 0), width=2,
+                )
+
+        if cursor_fraction is None or span_seconds <= 0:
+            return
+
+        cursor_column = calibration["left"] + cursor_fraction * pixel_span
+        cursor_x = int(box_x + cursor_column * scale)
+        draw.line(
+            [(cursor_x, box_y + 2), (cursor_x, box_y + thumbnail.height - 2)],
+            fill=(255, 235, 0), width=3,
+        )
+        draw.polygon(
+            [
+                (cursor_x - 7, box_y + 2),
+                (cursor_x + 7, box_y + 2),
+                (cursor_x, box_y + 13),
+            ],
+            fill=(255, 235, 0),
+        )
 
     def create_video(
         self, frames_dir, destination, sample_count, fps
@@ -422,6 +974,13 @@ class SmileUviData:
                 )
 
             temporary.replace(destination)
+
+            # Keep the frame layout beside the video for the player.
+            meta = frames_dir / FRAME_META_FILENAME
+            if meta.is_file():
+                shutil.copyfile(
+                    meta, destination.with_suffix(".json")
+                )
         finally:
             if writer is not None:
                 writer.release()
@@ -446,29 +1005,229 @@ class SmileUviData:
         ]
 
 
+class SourceStatusWidget(ttk.Frame):
+    """Traffic light + source radio for one SMILE data archive."""
+
+    COLORS = {
+        "ok": ("#1b5e20", "#4caf50"),
+        "down": ("#7f1d1d", "#e53935"),
+        "moved": ("#7f1d1d", "#e53935"),
+        "checking": ("#5d4c00", "#fbc02d"),
+        "unknown": ("#37474f", "#90a4ae"),
+    }
+
+    STATE_WORDS = {
+        "ok": "OK",
+        "down": "DOWN",
+        "moved": "ROUTES CHANGED",
+        "checking": "checking...",
+        "unknown": "unknown",
+    }
+
+    def __init__(self, parent, title, link_url, probe, source_key,
+                 var_source):
+        """Build radio, bulb, labels, link, check button, and mode menu."""
+        super().__init__(parent)
+        self._title = title
+        self._link_url = link_url
+        self._probe = probe
+        self._state = "unknown"
+        self._detail = ""
+        self._probing = False
+        self._mode = DEFAULT_MODE
+        self._after_id = None
+
+        self.var_source_radio = ttk.Radiobutton(
+            self, text=title, variable=var_source, value=source_key,
+        )
+        self.var_source_radio.pack(side=tk.LEFT, padx=(4, 6))
+
+        self.canvas = tk.Canvas(
+            self, width=24, height=24, highlightthickness=0,
+        )
+        self.canvas.pack(side=tk.LEFT, padx=(0, 6))
+        self._bulb = self.canvas.create_oval(
+            3, 3, 21, 21, fill="#90a4ae", outline="#37474f", width=2,
+        )
+
+        text_frame = ttk.Frame(self)
+        text_frame.pack(side=tk.LEFT)
+        self.var_state = tk.StringVar(value=self._state_text())
+        self.var_detail = tk.StringVar(value="")
+        ttk.Label(
+            text_frame, textvariable=self.var_state,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor=tk.W)
+
+        # Clickable link to the archive being monitored.
+        self.link = tk.Label(
+            text_frame,
+            text=link_url,
+            foreground="#1565c0",
+            font=("Segoe UI", 8, "underline"),
+            cursor="hand2",
+        )
+        self.link.pack(anchor=tk.W)
+        self.link.bind(
+            "<Button-1>",
+            lambda _e: webbrowser.open(self._link_url),
+        )
+        ttk.Label(
+            text_frame, textvariable=self.var_detail,
+            font=("Segoe UI", 8),
+        ).pack(anchor=tk.W)
+
+        button_frame = ttk.Frame(self)
+        button_frame.pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(
+            button_frame, text="Check", width=7,
+            command=self.check,
+        ).pack(side=tk.LEFT)
+        self.var_mode = tk.StringVar(value=MODE_LABELS[self._mode])
+        self.mode_menu = tk.Menu(
+            self, tearoff=0, postcommand=self._post_menu,
+        )
+        for mode in (MODE_MANUAL, MODE_60S):
+            self.mode_menu.add_radiobutton(
+                label=MODE_LABELS[mode], value=mode,
+                variable=self.var_mode,
+                command=lambda m=mode: self.set_mode(m),
+            )
+        self.mode_button = ttk.Menubutton(
+            button_frame, textvariable=self.var_mode,
+            width=11, menu=self.mode_menu,
+        )
+        self.mode_button.pack(side=tk.LEFT, padx=(4, 0))
+
+        self.bind("<Destroy>", self._on_destroy)
+
+    def set_mode(self, mode):
+        """Switch between manual checks and the timed auto-check."""
+        self._mode = mode
+        try:
+            self.var_mode.set(MODE_LABELS.get(mode, mode))
+        except tk.TclError:
+            pass
+        if MODE_INTERVALS_MS.get(mode) is None:
+            self._cancel_timer()
+        else:
+            self.check()
+
+    def _post_menu(self):
+        """Keep the radio selection in sync with the current mode."""
+        self.var_mode.set(MODE_LABELS.get(self._mode, self._mode))
+
+    def _on_destroy(self, _event):
+        """Stop the automatic refresh timer when the widget is gone."""
+        self._cancel_timer()
+
+    def _state_text(self):
+        """Return the bold status line for the current state."""
+        word = self.STATE_WORDS.get(self._state, self._state)
+        return f"{self._title}: {word}"
+
+    def set_state(self, state, detail=""):
+        """Paint the bulb and refresh the labels (main thread only)."""
+        self._state = state
+        self._detail = detail
+        outline, fill = self.COLORS.get(state, self.COLORS["unknown"])
+        try:
+            self.canvas.itemconfigure(
+                self._bulb, fill=fill, outline=outline,
+            )
+            self.var_state.set(self._state_text())
+            self.var_detail.set(detail)
+        except tk.TclError:
+            pass
+
+    def check(self):
+        """Probe this archive in a background thread."""
+        if self._probing:
+            return
+        self._probing = True
+        self.set_state("checking", "")
+        threading.Thread(
+            target=self._worker, daemon=True,
+        ).start()
+
+    def _worker(self):
+        """Probe the service and apply the result on the UI thread."""
+        try:
+            state, detail = self._probe()
+        except Exception as exc:  # noqa: BLE001 - keep UI alive
+            state, detail = "down", f"{type(exc).__name__}: {exc}"
+        self._probing = False
+        try:
+            self.after(0, self._apply, state, detail)
+        except tk.TclError:
+            return
+        self.schedule_refresh()
+
+    def _apply(self, state, detail):
+        """Apply a probe result on the UI thread."""
+        self.set_state(state, detail)
+
+    def _cancel_timer(self):
+        """Cancel any pending automatic probe."""
+        if getattr(self, "_after_id", None):
+            try:
+                self.after_cancel(self._after_id)
+            except (tk.TclError, ValueError):
+                pass
+        self._after_id = None
+
+    def schedule_refresh(self, delay=None):
+        """Queue the next automatic probe according to the mode."""
+        self._cancel_timer()
+        if delay is None:
+            delay = MODE_INTERVALS_MS.get(self._mode)
+        if delay is None:
+            return
+        try:
+            self._after_id = self.after(delay, self.check)
+        except tk.TclError:
+            self._after_id = None
+
+
 class VideoPlayerWidget(ttk.Frame):
     """Plays an MP4 file using OpenCV on a tkinter Canvas."""
 
     def __init__(self, parent, width=640, height=480):
-        """Build the canvas, seek bar, and transport controls."""
+        """Build the two canvases, seek bar, and transport controls.
+
+        Everything lives inside one bordered box that adapts to the window:
+        the UVI image and the MAG plot keep their proportions inside it and
+        are always fully visible, never cropped.
+        """
         super().__init__(parent)
-        self.canvas = tk.Canvas(
-            self, width=width, height=height,
-            bg="black", highlightthickness=0,
-        )
-        self.canvas.pack(fill=tk.BOTH, expand=True)
         self._cap = None
         self._playing = False
         self._after_id = None
         self._width = width
         self._height = height
-        self._photo = None
+        self._photos = []
+        self._last_frame = None
+        self._split = 0
         self._video_path = None
         self._total_frames = 0
 
-        # Seek bar
-        seek_frame = ttk.Frame(self)
-        seek_frame.pack(fill=tk.X, pady=(4, 0))
+        self.stage = tk.Frame(
+            self, bg="black", relief=tk.SUNKEN, borderwidth=1,
+        )
+        self.stage.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+
+        self.video_canvas = tk.Canvas(
+            self.stage, width=width, height=height,
+            bg="black", highlightthickness=0,
+        )
+        self.video_canvas.pack(anchor=tk.N)
+
+        # Controls between the two images
+        self.controls = ttk.Frame(self.stage)
+        self.controls.pack(fill=tk.X, pady=(4, 4))
+
+        seek_frame = ttk.Frame(self.controls)
+        seek_frame.pack(fill=tk.X)
         self.seek_bar = ttk.Scale(
             seek_frame, from_=0, to=100,
             orient=tk.HORIZONTAL,
@@ -477,8 +1236,7 @@ class VideoPlayerWidget(ttk.Frame):
         self.seek_bar.pack(fill=tk.X, padx=4)
         self.seek_bar.set(0)
 
-        # Transport buttons
-        btn_frame = ttk.Frame(self)
+        btn_frame = ttk.Frame(self.controls)
         btn_frame.pack(fill=tk.X, pady=(2, 0))
         self.btn_stop = ttk.Button(
             btn_frame, text="Stop",
@@ -501,34 +1259,95 @@ class VideoPlayerWidget(ttk.Frame):
         )
         self.btn_forward.pack(side=tk.LEFT, padx=2)
 
-        self.lbl_status = ttk.Label(
-            self, text="No video loaded",
-            anchor=tk.W,
+        self.mag_canvas = tk.Canvas(
+            self.stage, width=width, height=height,
+            bg="black", highlightthickness=0,
         )
-        self.lbl_status.pack(fill=tk.X, pady=(2, 0))
+        self.mag_canvas.pack(anchor=tk.N)
+
+        self.stage.bind("<Configure>", self._on_stage_configure)
+
+    def _on_stage_configure(self, event):
+        """Remember the box size and rescale the current frame into it."""
+        self._width = max(1, event.width)
+        self._height = max(1, event.height)
+        self._redraw()
+
+    def _redraw(self):
+        """Repaint the last frame at the current width."""
+        if getattr(self, "_last_frame", None) is None:
+            return
+        self._show_frame(self._last_frame)
+
+    def _load_frame_split(self, path: Path):
+        """Read where the frame splits into UVI image and MAG plot."""
+        sidecar = path.with_suffix(".json")
+        if not sidecar.is_file():
+            self._split = 0
+            return
+        try:
+            with open(sidecar, encoding="utf-8") as handle:
+                meta = json.load(handle)
+            self._split = int(meta["split"])
+        except (OSError, ValueError, KeyError, TypeError):
+            self._split = 0
+
+    def _show_frame(self, frame_rgb):
+        """Fit *frame_rgb* into the stage, split into UVI and MAG canvases.
+
+        Both parts share one scale, so their proportions are kept and the
+        whole pair always fits inside the box; the box is what adapts to the
+        window.
+        """
+        self._last_frame = frame_rgb
+        image = Image.fromarray(frame_rgb)
+
+        split = self._split
+        if split <= 0 or split >= image.height:
+            split = image.height // 2
+
+        self.update_idletasks()
+        controls = self.controls.winfo_height() or 60
+        available_width = max(50, self._width - 4)
+        available_height = max(80, self._height - controls - 12)
+
+        scale = min(
+            available_width / image.width,
+            available_height / image.height,
+        )
+        width = max(1, int(round(image.width * scale)))
+
+        parts = (
+            (self.video_canvas, image.crop((0, 0, image.width, split))),
+            (self.mag_canvas, image.crop((0, split, image.width, image.height))),
+        )
+        photos = []
+        for canvas, part in parts:
+            height = max(1, int(round(part.height * scale)))
+            fitted = part.resize((width, height), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(fitted)
+            photos.append(photo)
+            canvas.delete("all")
+            canvas.config(width=width, height=height)
+            canvas.create_image(width // 2, 0, image=photo, anchor=tk.N)
+        self._photos = photos
 
     def load_video(self, path: Path):
         """Load an MP4 file. Must be called from the main thread."""
         self.stop()
         if not path.is_file():
-            self.lbl_status.config(
-                text=f"Not found: {path.name}"
-            )
             return
         self._cap = cv2.VideoCapture(str(path))
         self._video_path = path
         if not self._cap.isOpened():
-            self.lbl_status.config(text="Failed to open video")
             self._cap = None
             return
-        fps = self._cap.get(cv2.CAP_PROP_FPS)
         frames = int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        self.lbl_status.config(
-            text=f"{path.name}  ({frames}f @ {fps:.1f}fps)"
-        )
         self._total_frames = frames
+        self._load_frame_split(path)
         self.seek_bar.config(from_=0, to=max(frames - 1, 1))
         self.seek_bar.set(0)
+        self._read_first_frame()
 
     def toggle_play(self):
         """Toggle play/pause of the loaded video."""
@@ -542,9 +1361,6 @@ class VideoPlayerWidget(ttk.Frame):
                     str(self._video_path)
                 )
                 if not self._cap.isOpened():
-                    self.lbl_status.config(
-                        text="Failed to reopen video"
-                    )
                     self._cap = None
                     return
             current = int(
@@ -571,8 +1387,21 @@ class VideoPlayerWidget(ttk.Frame):
             self._cap.release()
             self._cap = None
         self.btn_play.config(text="Play")
-        self.canvas.delete("all")
-        self._photo = None
+        for canvas in (self.video_canvas, self.mag_canvas):
+            canvas.delete("all")
+        self._photos = []
+        self._last_frame = None
+        self._split = 0
+
+    def _read_first_frame(self):
+        """Show frame 0 right after loading the video."""
+        if self._cap is None:
+            return
+        self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        ret, frame = self._cap.read()
+        if not ret:
+            return
+        self._show_frame(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
     def stop_playback(self):
         """Stop the playback loop but keep the current frame visible."""
@@ -602,17 +1431,7 @@ class VideoPlayerWidget(ttk.Frame):
         if not ret:
             return
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame = cv2.resize(
-            frame, (self._width, self._height),
-            interpolation=cv2.INTER_AREA,
-        )
-        img = Image.fromarray(frame)
-        self._photo = ImageTk.PhotoImage(img)
-        self.canvas.delete("all")
-        self.canvas.create_image(
-            self._width // 2, self._height // 2,
-            image=self._photo, anchor=tk.CENTER,
-        )
+        self._show_frame(frame)
         self.seek_bar.set(target)
 
     def _on_seek(self, value):
@@ -625,17 +1444,7 @@ class VideoPlayerWidget(ttk.Frame):
         if not ret:
             return
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame = cv2.resize(
-            frame, (self._width, self._height),
-            interpolation=cv2.INTER_AREA,
-        )
-        img = Image.fromarray(frame)
-        self._photo = ImageTk.PhotoImage(img)
-        self.canvas.delete("all")
-        self.canvas.create_image(
-            self._width // 2, self._height // 2,
-            image=self._photo, anchor=tk.CENTER,
-        )
+        self._show_frame(frame)
 
     def _tick(self):
         """Advance one frame and schedule the next tick."""
@@ -646,17 +1455,7 @@ class VideoPlayerWidget(ttk.Frame):
             self.stop_playback()
             return
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame = cv2.resize(
-            frame, (self._width, self._height),
-            interpolation=cv2.INTER_AREA,
-        )
-        img = Image.fromarray(frame)
-        self._photo = ImageTk.PhotoImage(img)
-        self.canvas.delete("all")
-        self.canvas.create_image(
-            self._width // 2, self._height // 2,
-            image=self._photo, anchor=tk.CENTER,
-        )
+        self._show_frame(frame)
         pos = int(self._cap.get(cv2.CAP_PROP_POS_FRAMES))
         self.seek_bar.set(pos)
         delay = int(
@@ -730,6 +1529,16 @@ class ControlPanel(ttk.Frame):
             command=self._on_create_video,
         )
         self.btn_video.pack(side=tk.LEFT, padx=4)
+        self.btn_refresh = ttk.Button(
+            btn_frame, text="Refresh",
+            command=self.refresh_catalog,
+        )
+        self.btn_refresh.pack(side=tk.LEFT, padx=4)
+        self.btn_delete = ttk.Button(
+            btn_frame, text="Delete",
+            command=self._on_delete,
+        )
+        self.btn_delete.pack(side=tk.LEFT, padx=4)
 
         self.var_status = tk.StringVar(value="Ready")
         ttk.Label(
@@ -772,18 +1581,6 @@ class ControlPanel(ttk.Frame):
         self.tree.bind(
             "<<TreeviewSelect>>", self._on_catalog_select
         )
-
-        btn_row = ttk.Frame(bottom)
-        btn_row.pack(fill=tk.X, pady=(4, 0))
-        ttk.Button(
-            btn_row, text="Refresh",
-            command=self.refresh_catalog,
-        ).pack(side=tk.LEFT, padx=2)
-        self.btn_delete = ttk.Button(
-            btn_row, text="Delete",
-            command=self._on_delete,
-        )
-        self.btn_delete.pack(side=tk.LEFT, padx=2)
 
         self.tree.bind("<Button-1>", self._on_tree_click)
 
@@ -857,48 +1654,66 @@ class ControlPanel(ttk.Frame):
                 self._marked.add(path_str)
         self.tree.item(row, values=values)
 
+    def _frames_dir_for(self, video_path: Path) -> Path:
+        """Return the frames_Nsamples folder next to *video_path*."""
+        parts = video_path.stem.split("_")
+        samples = next(
+            (p for p in parts if p.endswith("samples")), None
+        )
+        if samples is None:
+            return None
+        return video_path.parent / f"frames_{samples}"
+
     def _on_delete(self):
-        """Delete the day directory (and all contents) for checked/selected videos."""
-        paths = set(self._marked)
-        sel = self.tree.selection()
-        for item_id in sel:
-            item = self.tree.item(item_id)
-            if item["tags"]:
-                paths.add(str(item["tags"][0]))
+        """Delete the checked videos, their sidecar, and their frames."""
+        paths = {p for p in self._marked if Path(p).is_file()}
         if not paths:
             messagebox.showinfo(
                 "Delete",
-                "Check or select a video first.",
+                "Check a video first.",
             )
             return
 
-        # Derive the day directory for each video (mp4.parent)
-        day_dirs = sorted({Path(p).parent for p in paths})
-        day_names = ", ".join(d.name for d in day_dirs)
+        # Only what is checked: the MP4, its .json, and its frames folder
+        targets = []
+        for p in sorted(paths):
+            video = Path(p)
+            frames = self._frames_dir_for(video)
+            targets.append((video, video.with_suffix(".json"), frames))
 
+        names = ", ".join(v.name for v, _, _ in targets)
         if not messagebox.askyesno(
             "Confirm Delete",
-            f"Delete {len(day_dirs)} day folder(s) and ALL contents?\n"
-            f"Folders: {day_names}\n"
+            f"Delete {len(targets)} checked video(s)?\n"
+            f"Files: {names}\n"
+            "Each one removes its .json and its frames folder.\n"
             "This cannot be undone.",
         ):
             return
 
-        # Release the video file handle before deleting
-        self.app.player.stop()
+        # Release the video file handle if one of them is loaded
+        if str(self.app.player._video_path) in paths:
+            self.app.player.stop()
 
         errors = []
-        for d in day_dirs:
-            try:
-                if d.is_dir():
-                    shutil.rmtree(d)
-            except OSError as e:
-                errors.append(f"{d.name}: {e}")
+        for video, sidecar, frames in targets:
+            for target in (video, sidecar):
+                try:
+                    if target.is_file():
+                        target.unlink()
+                except OSError as e:
+                    errors.append(f"{target.name}: {e}")
+            if frames is not None:
+                try:
+                    if frames.is_dir():
+                        shutil.rmtree(frames)
+                except OSError as e:
+                    errors.append(f"{frames.name}: {e}")
 
         if errors:
             messagebox.showerror(
                 "Delete",
-                "Some folders could not be deleted:\n"
+                "Some items could not be deleted:\n"
                 + "\n".join(errors),
             )
 
@@ -913,8 +1728,15 @@ class SmileUviApp:
         """Create the main window, data layer, player, and control panel."""
         self.root = tk.Tk()
         self.root.title("SMILE UVI - Daily Sampler")
-        self.root.geometry("1100x700")
-        self.root.minsize(900, 550)
+        # Square window: 1000x1000 when it fits, otherwise the
+        # largest square the screen allows (min of its resolution).
+        screen_side = min(
+            self.root.winfo_screenwidth(),
+            self.root.winfo_screenheight(),
+        )
+        side = min(1000, screen_side) if screen_side else 1000
+        self.root.geometry(f"{side}x{side}")
+        self.root.minsize(550, min(900, side))
         self.root.lift()
         self.root.attributes("-topmost", True)
         self.root.after_idle(
@@ -922,13 +1744,33 @@ class SmileUviApp:
         )
         self.root.focus_force()
 
-        # Top bar: About button
+        # Top bar: data sources with status lights + About button
         top_bar = ttk.Frame(self.root)
         top_bar.pack(fill=tk.X, side=tk.TOP)
         ttk.Button(
             top_bar, text="About",
             command=self._show_about,
         ).pack(side=tk.RIGHT, padx=8, pady=4)
+
+        self.var_source = tk.StringVar(value=DEFAULT_SOURCE)
+        self.esa_status = SourceStatusWidget(
+            top_bar, SOURCE_LABELS[SOURCE_ESA], TAP_LINK_URL,
+            check_tap_status, SOURCE_ESA, self.var_source,
+        )
+        self.esa_status.pack(side=tk.LEFT, pady=2)
+        ttk.Separator(
+            top_bar, orient=tk.VERTICAL,
+        ).pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=4)
+        self.nssdc_status = SourceStatusWidget(
+            top_bar, SOURCE_LABELS[SOURCE_CNSA], NSSDC_BASE_URL,
+            check_nssdc_status, SOURCE_CNSA, self.var_source,
+        )
+        self.nssdc_status.pack(side=tk.LEFT, pady=2)
+
+        self._status_widgets = (
+            self.esa_status, self.nssdc_status,
+        )
+        self.root.after(300, self._check_all_sources)
 
         self.data = SmileUviData(output_root=Path("data"))
 
@@ -956,7 +1798,7 @@ class SmileUviApp:
         """Show the About dialog with credits and license info."""
         dlg = tk.Toplevel(self.root)
         dlg.title("About SMILE UVI")
-        dlg.geometry("420x320")
+        dlg.geometry("320x420")
         dlg.resizable(False, False)
         dlg.transient(self.root)
         dlg.grab_set()
@@ -969,8 +1811,8 @@ class SmileUviApp:
             dlg,
             text=(
                 "Download daily UVI quick-look frames from the\n"
-                "ESA SMILE mission archive, render annotated\n"
-                "frames, and produce a short MP4 video."
+                "ESA SMILE mission archive, render them with\n"
+                "the MAG daily plot, and produce a short MP4."
             ),
             justify=tk.CENTER,
         ).pack(pady=(0, 12))
@@ -1008,6 +1850,11 @@ class SmileUviApp:
             dlg, text="Close",
             command=dlg.destroy,
         ).pack(pady=(0, 12))
+
+    def _check_all_sources(self):
+        """Probe both archives so the two status lights stay current."""
+        for widget in self._status_widgets:
+            widget.check()
 
     def start_download(self):
         """Begin the download workflow in a background thread."""
@@ -1048,9 +1895,14 @@ class SmileUviApp:
             odir.mkdir(parents=True, exist_ok=True)
 
             with make_session() as session:
-                products = self.data.query_products(
-                    session, start, end,
-                )
+                if self.var_source.get() == SOURCE_CNSA:
+                    products = self.data.query_nssdc_products(
+                        session, start, end, "UVI",
+                    )
+                else:
+                    products = self.data.query_products(
+                        session, start, end,
+                    )
                 selected = self.data.select_samples(
                     products, start, samples, prefix,
                 )
@@ -1092,7 +1944,72 @@ class SmileUviApp:
 
                 fdir = self.data.frames_dir(day, samples)
                 fdir.mkdir(parents=True, exist_ok=True)
-                size = (1280, 1080)
+
+                try:
+                    if self.var_source.get() == SOURCE_CNSA:
+                        mag_products = self.data.query_nssdc_products(
+                            session, start, end, "MAG",
+                        )
+                    else:
+                        mag_products = self.data.query_mag_products(
+                            session, start, end,
+                        )
+                    mag_by_slot = self.data.select_mag_products(
+                        mag_products, start, samples,
+                    )
+                    mag_note = f"{len(mag_products)} MAG products"
+                except Exception as mag_error:
+                    mag_products = []
+                    mag_by_slot = {}
+                    mag_note = f"MAG query failed: {mag_error}"
+
+                mag_daily = self.data.pick_mag_daily_product(
+                    mag_products
+                )
+                mag_daily_image = None
+                if mag_daily is not None:
+                    try:
+                        mag_daily_image = self.data.download_product(
+                            session, mag_daily, odir,
+                        )
+                        mag_note += (
+                            f", full-day plot: "
+                            f"{mag_daily['filename']}"
+                        )
+                    except Exception as image_error:
+                        mag_note += f", plot failed: {image_error}"
+
+                self.root.after(
+                    0,
+                    lambda m=mag_note: self.panel.set_status(
+                        f"MAG: {m}"
+                    ),
+                )
+
+                uvi_sizes = []
+                for product in selected.values():
+                    path = odir / product["filename"]
+                    if valid_png(path):
+                        with Image.open(path) as image:
+                            uvi_sizes.append(image.size)
+
+                mag_size = None
+                if mag_daily_image is not None and valid_png(
+                    mag_daily_image
+                ):
+                    with Image.open(mag_daily_image) as image:
+                        mag_size = image.size
+
+                layout = plan_layout(uvi_sizes, mag_size)
+                self.root.after(
+                    0,
+                    lambda l=layout: self.panel.set_status(
+                        f"Layout: {l['width']}x{l['height']} "
+                        f"(UVI {l['uvi_height']} px, "
+                        f"MAG {l['mag_height']} px, both same width)"
+                    ),
+                )
+
                 for slot in range(samples):
                     slot_start = start + timedelta(
                         seconds=(
@@ -1112,14 +2029,23 @@ class SmileUviApp:
                         )
                         if valid_png(src_path):
                             source = src_path
-                    frame_path = (
-                        fdir / f"frame_{slot:06d}.png"
+
+                    slot_mag = mag_by_slot.get(slot, [])
+                    fraction = self.data.mag_cursor_fraction(
+                        mag_daily, slot_start, slot_end,
                     )
+
                     self.data.render_frame(
-                        source, frame_path,
+                        source,
+                        fdir / f"frame_{slot:06d}.png",
                         slot_start, slot_end,
-                        product, size,
+                        product, layout,
+                        mag_products=slot_mag,
+                        mag_product=mag_daily,
+                        mag_image=mag_daily_image,
+                        cursor_fraction=fraction,
                     )
+
                     time.sleep(0.01)
                     self.root.after(
                         0,
@@ -1128,6 +2054,15 @@ class SmileUviApp:
                             f"Rendering frame {s}/{n}..."
                         ),
                     )
+
+                with open(fdir / FRAME_META_FILENAME, "w", encoding="utf-8") as handle:
+                    json.dump({
+                        "width": layout["width"],
+                        "uvi_height": layout["uvi_height"],
+                        "split": layout["uvi_height"] + FRAME_GAP,
+                        "mag_height": layout["mag_height"],
+                        "height": layout["height"],
+                    }, handle)
 
             self.root.after(
                 0,
@@ -1143,6 +2078,8 @@ class SmileUviApp:
                 0,
                 lambda: self.panel.set_status(error_msg),
             )
+            # A failed query usually means the service is down: re-probe.
+            self.root.after(0, self._check_all_sources)
         finally:
             self._busy = False
 

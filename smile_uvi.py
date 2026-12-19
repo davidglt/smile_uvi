@@ -37,7 +37,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "1.10"
+__version__ = "1.11.1"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -1857,33 +1857,56 @@ class SmileUviApp:
             widget.check()
 
     def start_download(self):
-        """Begin the download workflow in a background thread."""
+        """Begin the download workflow in a background thread.
+
+        Reads all tkinter variables on the main thread and passes plain
+        values to the worker so no tk.Variable is accessed off-thread.
+        """
         if self._busy:
             return
         self._busy = True
         self.panel.set_status("Downloading...")
+
+        day_str = self.panel.var_date.get()
+        samples = self.panel.var_samples.get()
+        prefix = self.panel.var_prefix.get()
+        source = self.var_source.get()
+
         threading.Thread(
-            target=self._worker_download, daemon=True,
+            target=self._worker_download,
+            args=(day_str, samples, prefix, source),
+            daemon=True,
         ).start()
 
     def start_video(self):
-        """Begin the video creation workflow in a background thread."""
+        """Begin the video creation workflow in a background thread.
+
+        Reads all tkinter variables on the main thread and passes plain
+        values to the worker so no tk.Variable is accessed off-thread.
+        """
         if self._busy:
             return
         self._busy = True
         self.panel.set_status("Creating video...")
+
+        day_str = self.panel.var_date.get()
+        samples = self.panel.var_samples.get()
+        fps = self.panel.var_fps.get()
+
         threading.Thread(
-            target=self._worker_video, daemon=True,
+            target=self._worker_video,
+            args=(day_str, samples, fps),
+            daemon=True,
         ).start()
 
-    def _worker_download(self):
-        """Background worker: query, download, and render frames."""
+    def _worker_download(self, day_str, samples, prefix, source):
+        """Background worker: query, download, and render frames.
+
+        Parameters *day_str*, *samples*, *prefix*, and *source* are plain
+        values captured on the main thread by :meth:`start_download`.
+        """
         try:
-            day = date.fromisoformat(
-                self.panel.var_date.get()
-            )
-            samples = self.panel.var_samples.get()
-            prefix = self.panel.var_prefix.get()
+            day = date.fromisoformat(day_str)
 
             start = datetime.combine(
                 day, datetime.min.time(),
@@ -1895,7 +1918,7 @@ class SmileUviApp:
             odir.mkdir(parents=True, exist_ok=True)
 
             with make_session() as session:
-                if self.var_source.get() == SOURCE_CNSA:
+                if source == SOURCE_CNSA:
                     products = self.data.query_nssdc_products(
                         session, start, end, "UVI",
                     )
@@ -1946,7 +1969,7 @@ class SmileUviApp:
                 fdir.mkdir(parents=True, exist_ok=True)
 
                 try:
-                    if self.var_source.get() == SOURCE_CNSA:
+                    if source == SOURCE_CNSA:
                         mag_products = self.data.query_nssdc_products(
                             session, start, end, "MAG",
                         )
@@ -2022,13 +2045,13 @@ class SmileUviApp:
                         ),
                     )
                     product = selected.get(slot)
-                    source = None
+                    source_img = None
                     if product:
                         src_path = (
                             odir / product["filename"]
                         )
                         if valid_png(src_path):
-                            source = src_path
+                            source_img = src_path
 
                     slot_mag = mag_by_slot.get(slot, [])
                     fraction = self.data.mag_cursor_fraction(
@@ -2036,7 +2059,7 @@ class SmileUviApp:
                     )
 
                     self.data.render_frame(
-                        source,
+                        source_img,
                         fdir / f"frame_{slot:06d}.png",
                         slot_start, slot_end,
                         product, layout,
@@ -2083,14 +2106,14 @@ class SmileUviApp:
         finally:
             self._busy = False
 
-    def _worker_video(self):
-        """Background worker: create MP4 and load into player."""
+    def _worker_video(self, day_str, samples, fps):
+        """Background worker: create MP4 and load into player.
+
+        Parameters *day_str*, *samples*, and *fps* are plain values
+        captured on the main thread by :meth:`start_video`.
+        """
         try:
-            day = date.fromisoformat(
-                self.panel.var_date.get()
-            )
-            samples = self.panel.var_samples.get()
-            fps = self.panel.var_fps.get()
+            day = date.fromisoformat(day_str)
 
             fdir = self.data.frames_dir(day, samples)
             vpath = self.data.video_path(

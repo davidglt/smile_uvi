@@ -26,6 +26,9 @@ from requests.adapters import HTTPAdapter
 from tkinter import ttk, messagebox
 from urllib3.util.retry import Retry
 
+from smile_orbit import parse_oem_orbit, render_orbit_scene
+from smile_orbit import parse_nssdc_orbit_cdf, select_nssdc_orbit_product
+from smile_orbit import select_orbit_product
 from smile_sampling import DAY_SECONDS, parse_timestamp, select_samples
 
 
@@ -37,7 +40,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "1.11.1"
+__version__ = "1.11.2"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -52,6 +55,12 @@ TAP_LINK_URL = BASE_URL + "/tap"
 NSSDC_BASE_URL = "https://smile.nssdc.ac.cn"
 NSSDC_LIST_URL = NSSDC_BASE_URL + "/product/smile/quicklook/image/list.htm"
 NSSDC_IMAGE_URL = NSSDC_BASE_URL + "/quicklook/"
+NSSDC_AUXILIARY_LIST_URL = (
+    NSSDC_BASE_URL + "/product/smile/auxiliary/list.htm"
+)
+NSSDC_AUXILIARY_DOWNLOAD_URL = (
+    NSSDC_BASE_URL + "/product/smile/auxiliary/download.htm"
+)
 NSSDC_PAGE_LIMIT = 500
 
 # Data sources selectable in the top bar
@@ -612,6 +621,69 @@ class SmileUviData:
         products.sort(key=lambda p: (p["begin_time"], p["filename"]))
         return products
 
+    def query_nssdc_orbit_products(self, session, start, end) -> list:
+        """Query NSSDC for measured GSE orbit CDF files in a UTC range."""
+        products = []
+        offset = 0
+
+        while True:
+            response = session.post(
+                NSSDC_AUXILIARY_LIST_URL,
+                data={
+                    "aux_type": "MOF",
+                    "limit": str(NSSDC_PAGE_LIMIT),
+                    "start": str(offset),
+                    "order": "data_time",
+                    "type": "DESC",
+                    "start_time": start.strftime("%Y-%m-%d %H:%M:%S"),
+                    "end_time": end.strftime("%Y-%m-%d %H:%M:%S"),
+                },
+                timeout=(30, 180),
+            )
+            response.raise_for_status()
+
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise RuntimeError(
+                    "Unexpected NSSDC orbit response:\n"
+                    + response.text[:1500]
+                ) from exc
+
+            if not payload.get("success", True):
+                raise RuntimeError(
+                    f"NSSDC orbit service error code "
+                    f"{payload.get('errorCode')}"
+                )
+
+            page = payload.get("page") or {}
+            records = page.get("records") or []
+            products.extend(
+                {
+                    "product_class": record.get("product_class", ""),
+                    "data_time": record.get("data_time", ""),
+                    "file_path": record.get("file_path", ""),
+                    "filename": record.get("file_name", ""),
+                    "file_version": record.get("file_version", ""),
+                    "tsy_id": record.get("tsy_id"),
+                }
+                for record in records
+                if (record.get("product_class") or "").upper()
+                == "MEAS-ORBIT"
+            )
+
+            total = int(page.get("total") or 0)
+            offset += len(records)
+            if not records or offset >= total:
+                break
+            if offset >= MAX_RECORDS:
+                raise RuntimeError(
+                    "Possible NSSDC orbit result truncation. "
+                    "Refine the query."
+                )
+
+        return products
+
     def select_mag_products(
         self, mag_products, start, sample_count
     ) -> dict:
@@ -975,15 +1047,172 @@ class SmileUviData:
 
             temporary.replace(destination)
 
-            # Keep the frame layout beside the video for the player.
+            # Keep the frame layout and orbit track beside the video.
             meta = frames_dir / FRAME_META_FILENAME
             if meta.is_file():
-                shutil.copyfile(
-                    meta, destination.with_suffix(".json")
+                with meta.open(encoding="utf-8") as handle:
+                    video_meta = json.load(handle)
+                orbit_meta = frames_dir / "orbit.json"
+                if orbit_meta.is_file():
+                    with orbit_meta.open(encoding="utf-8") as handle:
+                        video_meta["orbit"] = json.load(handle)
+                sidecar = destination.with_suffix(".json")
+                sidecar_part = sidecar.with_name(
+                    sidecar.name + ".part"
                 )
+                try:
+                    with sidecar_part.open("w", encoding="utf-8") as handle:
+                        json.dump(video_meta, handle)
+                    sidecar_part.replace(sidecar)
+                finally:
+                    sidecar_part.unlink(missing_ok=True)
         finally:
             if writer is not None:
                 writer.release()
+            temporary.unlink(missing_ok=True)
+
+    def query_orbit_products(self, session, start, end) -> list:
+        """Query ESA for GSE OEM orbit files spanning a UTC day."""
+        start_text = start.strftime("%Y-%m-%dT%H:%M:%S")
+        end_text = end.strftime("%Y-%m-%dT%H:%M:%S")
+        query = f"""
+            SELECT filepath, filename, begin_time, end_time,
+                   descriptor, item_version
+            FROM smile.v_data_file_latest
+            WHERE data_item_type = 'AUXILIARY'
+              AND descriptor IN ('PRED-ORBIT-GSE',
+                                 'PRED-ORBIT-LT-GSE')
+              AND begin_time < {adql_string(end_text)}
+              AND end_time >= {adql_string(start_text)}
+            ORDER BY begin_time DESC, filename ASC
+        """
+        response = session.get(
+            f"{BASE_URL}/tap/sync",
+            params={
+                "REQUEST": "doQuery",
+                "LANG": "ADQL",
+                "FORMAT": "csv",
+                "MAXREC": 1000,
+                "QUERY": query,
+            },
+            timeout=(30, 180),
+        )
+        response.raise_for_status()
+        reader = csv.DictReader(
+            io.StringIO(response.text.lstrip("\ufeff"))
+        )
+        required = {
+            "filepath", "filename", "begin_time", "end_time",
+            "descriptor",
+        }
+        if not required.issubset(reader.fieldnames or []):
+            raise RuntimeError(
+                "Unexpected orbit TAP response:\n" + response.text[:1500]
+            )
+        return list(reader)
+
+    def download_orbit_product(self, session, product, day: date) -> Path:
+        """Download and cache a single OEM orbit file for *day*."""
+        filename = product["filename"]
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ":" in filename
+            or filename in {".", ".."}
+        ):
+            raise RuntimeError(f"Unexpected orbit filename: {filename!r}")
+
+        orbit_dir = self.day_dir(day) / "orbit"
+        orbit_dir.mkdir(parents=True, exist_ok=True)
+        destination = orbit_dir / filename
+        if destination.is_file():
+            with destination.open("rb") as handle:
+                cached_header = handle.read(64).lstrip(
+                    b"\xef\xbb\xbf \t\r\n"
+                )
+            if cached_header.startswith(b"CCSDS_OEM_VERS"):
+                return destination
+            raise RuntimeError(
+                f"Cached orbit file is not a valid OEM file: {filename}"
+            )
+
+        query = f"""
+            SELECT filepath, filename
+            FROM smile.v_data_file
+            WHERE filepath = {adql_string(product["filepath"])}
+              AND filename = {adql_string(filename)}
+        """
+        temporary = destination.with_name(destination.name + ".part")
+        try:
+            with session.get(
+                f"{BASE_URL}/data",
+                params={"retrieval_type": "PRODUCT", "QUERY": query},
+                stream=True,
+                timeout=(30, 300),
+            ) as response:
+                response.raise_for_status()
+                with temporary.open("wb") as output:
+                    for chunk in response.iter_content(
+                        chunk_size=1024 * 1024
+                    ):
+                        if chunk:
+                            output.write(chunk)
+            with temporary.open("rb") as handle:
+                header = handle.read(64).lstrip(b"\xef\xbb\xbf \t\r\n")
+            if not header.startswith(b"CCSDS_OEM_VERS"):
+                raise RuntimeError(
+                    f"ESA returned an invalid OEM file: {filename}"
+                )
+            temporary.replace(destination)
+            return destination
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def download_nssdc_orbit_product(
+        self, session, product, day: date
+    ) -> Path:
+        """Download and cache a single NSSDC measured-orbit CDF file."""
+        filename = product["filename"]
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ":" in filename
+            or filename in {".", ".."}
+        ):
+            raise RuntimeError(f"Unexpected orbit filename: {filename!r}")
+        if not product.get("tsy_id"):
+            raise RuntimeError(
+                f"NSSDC orbit product has no download ID: {filename}"
+            )
+
+        orbit_dir = self.day_dir(day) / "orbit"
+        orbit_dir.mkdir(parents=True, exist_ok=True)
+        destination = orbit_dir / filename
+        if destination.is_file():
+            parse_nssdc_orbit_cdf(destination, day)
+            return destination
+
+        temporary = destination.with_name(destination.name + ".part")
+        try:
+            with session.get(
+                NSSDC_AUXILIARY_DOWNLOAD_URL,
+                params={"tsy_id": product["tsy_id"]},
+                stream=True,
+                timeout=(30, 300),
+            ) as response:
+                response.raise_for_status()
+                with temporary.open("wb") as output:
+                    for chunk in response.iter_content(
+                        chunk_size=1024 * 1024
+                    ):
+                        if chunk:
+                            output.write(chunk)
+            parse_nssdc_orbit_cdf(temporary, day)
+            temporary.replace(destination)
+            return destination
+        finally:
             temporary.unlink(missing_ok=True)
 
     def get_cached_files(self, day: date, samples: int) -> list:
@@ -1210,6 +1439,11 @@ class VideoPlayerWidget(ttk.Frame):
         self._split = 0
         self._video_path = None
         self._total_frames = 0
+        self._frame_index = 0
+        self._orbit_track = None
+        self.on_orbit_loaded = None
+        self.on_frame = None
+        self._updating_seek = False
 
         self.stage = tk.Frame(
             self, bg="black", relief=tk.SUNKEN, borderwidth=1,
@@ -1277,28 +1511,33 @@ class VideoPlayerWidget(ttk.Frame):
         """Repaint the last frame at the current width."""
         if getattr(self, "_last_frame", None) is None:
             return
-        self._show_frame(self._last_frame)
+        self._show_frame(self._last_frame, self._frame_index)
 
     def _load_frame_split(self, path: Path):
-        """Read where the frame splits into UVI image and MAG plot."""
+        """Read the video layout and its optional orbit track."""
+        self._split = 0
+        self._orbit_track = None
         sidecar = path.with_suffix(".json")
         if not sidecar.is_file():
-            self._split = 0
             return
         try:
             with open(sidecar, encoding="utf-8") as handle:
                 meta = json.load(handle)
             self._split = int(meta["split"])
+            self._orbit_track = meta.get("orbit")
         except (OSError, ValueError, KeyError, TypeError):
             self._split = 0
+            self._orbit_track = None
 
-    def _show_frame(self, frame_rgb):
+    def _show_frame(self, frame_rgb, frame_index=None):
         """Fit *frame_rgb* into the stage, split into UVI and MAG canvases.
 
         Both parts share one scale, so their proportions are kept and the
         whole pair always fits inside the box; the box is what adapts to the
         window.
         """
+        if frame_index is not None:
+            self._frame_index = max(0, int(frame_index))
         self._last_frame = frame_rgb
         image = Image.fromarray(frame_rgb)
 
@@ -1331,6 +1570,12 @@ class VideoPlayerWidget(ttk.Frame):
             canvas.config(width=width, height=height)
             canvas.create_image(width // 2, 0, image=photo, anchor=tk.N)
         self._photos = photos
+        if self.on_frame is not None:
+            uvi_end = split
+            if self._split > 0:
+                uvi_end = max(1, min(image.height, self._split - FRAME_GAP))
+            uvi = np.asarray(image.crop((0, 0, image.width, uvi_end)))
+            self.on_frame(uvi, self._frame_index, self._total_frames)
 
     def load_video(self, path: Path):
         """Load an MP4 file. Must be called from the main thread."""
@@ -1341,12 +1586,15 @@ class VideoPlayerWidget(ttk.Frame):
         self._video_path = path
         if not self._cap.isOpened():
             self._cap = None
+            self._video_path = None
             return
         frames = int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT))
         self._total_frames = frames
         self._load_frame_split(path)
+        if self.on_orbit_loaded is not None:
+            self.on_orbit_loaded(self._orbit_track)
         self.seek_bar.config(from_=0, to=max(frames - 1, 1))
-        self.seek_bar.set(0)
+        self._set_seek(0)
         self._read_first_frame()
 
     def toggle_play(self):
@@ -1386,6 +1634,12 @@ class VideoPlayerWidget(ttk.Frame):
         if self._cap:
             self._cap.release()
             self._cap = None
+        self._video_path = None
+        self._total_frames = 0
+        self._frame_index = 0
+        self._orbit_track = None
+        if self.on_orbit_loaded is not None:
+            self.on_orbit_loaded(None)
         self.btn_play.config(text="Play")
         for canvas in (self.video_canvas, self.mag_canvas):
             canvas.delete("all")
@@ -1401,7 +1655,9 @@ class VideoPlayerWidget(ttk.Frame):
         ret, frame = self._cap.read()
         if not ret:
             return
-        self._show_frame(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        self._show_frame(
+            cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), 0
+        )
 
     def stop_playback(self):
         """Stop the playback loop but keep the current frame visible."""
@@ -1431,12 +1687,16 @@ class VideoPlayerWidget(ttk.Frame):
         if not ret:
             return
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        self._show_frame(frame)
-        self.seek_bar.set(target)
+        self._show_frame(frame, target)
+        self._set_seek(target)
 
     def _on_seek(self, value):
         """Seek to the frame indicated by the slider."""
-        if self._cap is None or self._total_frames == 0:
+        if (
+            self._updating_seek
+            or self._cap is None
+            or self._total_frames == 0
+        ):
             return
         target = int(float(value))
         self._cap.set(cv2.CAP_PROP_POS_FRAMES, target)
@@ -1444,7 +1704,7 @@ class VideoPlayerWidget(ttk.Frame):
         if not ret:
             return
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        self._show_frame(frame)
+        self._show_frame(frame, target)
 
     def _tick(self):
         """Advance one frame and schedule the next tick."""
@@ -1455,14 +1715,86 @@ class VideoPlayerWidget(ttk.Frame):
             self.stop_playback()
             return
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        self._show_frame(frame)
         pos = int(self._cap.get(cv2.CAP_PROP_POS_FRAMES))
-        self.seek_bar.set(pos)
+        self._show_frame(frame, max(0, pos - 1))
+        self._set_seek(pos)
         delay = int(
             1000 / max(self._cap.get(cv2.CAP_PROP_FPS), 1)
         )
         self.update_idletasks()
         self._after_id = self.after(delay, self._tick)
+
+    def _set_seek(self, value):
+        self._updating_seek = True
+        try:
+            self.seek_bar.set(value)
+        finally:
+            self._updating_seek = False
+
+
+class OrbitGlobeWidget(ttk.Frame):
+    """Display the Earth texture and the satellite's synchronized orbit."""
+
+    def __init__(self, parent):
+        super().__init__(parent, padding=4)
+        self._track = None
+        self._uvi_frame = None
+        self._frame_index = 0
+        self._frame_count = 0
+        self._photo = None
+        self._follow_satellite = tk.BooleanVar(value=False)
+        view_controls = ttk.Frame(self)
+        view_controls.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(view_controls, text="Aurora view").pack(side=tk.LEFT)
+        ttk.Checkbutton(
+            view_controls,
+            text="Follow satellite",
+            variable=self._follow_satellite,
+            command=self._redraw,
+        ).pack(side=tk.RIGHT)
+        self.canvas = tk.Canvas(
+            self,
+            bg="#040816",
+            highlightthickness=0,
+            width=340,
+            height=360,
+        )
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+        self.canvas.bind("<Configure>", self._on_configure)
+
+    def set_orbit(self, track):
+        self._track = track
+        self._uvi_frame = None
+        self._frame_index = 0
+        self._redraw()
+
+    def set_frame(self, uvi_frame, frame_index, frame_count):
+        self._uvi_frame = uvi_frame
+        self._frame_index = frame_index
+        self._frame_count = frame_count
+        self._redraw()
+
+    def _on_configure(self, _event):
+        self._redraw()
+
+    def _redraw(self):
+        width = max(160, self.canvas.winfo_width())
+        height = max(160, self.canvas.winfo_height())
+        image = render_orbit_scene(
+            self._uvi_frame,
+            self._track,
+            self._frame_index,
+            self._frame_count,
+            (width, height),
+            follow_satellite=self._follow_satellite.get(),
+        )
+        self._photo = ImageTk.PhotoImage(image)
+        self.canvas.delete("all")
+        self.canvas.create_image(
+            width // 2, height // 2,
+            image=self._photo,
+            anchor=tk.CENTER,
+        )
 
 
 class ControlPanel(ttk.Frame):
@@ -1784,8 +2116,17 @@ class SmileUviApp:
         )
         main.add(self.player, weight=3)
 
-        self.panel = ControlPanel(main, self)
-        main.add(self.panel, weight=2)
+        right_column = ttk.PanedWindow(
+            main, orient=tk.VERTICAL,
+        )
+        self.orbit = OrbitGlobeWidget(right_column)
+        right_column.add(self.orbit, weight=3)
+
+        self.panel = ControlPanel(right_column, self)
+        right_column.add(self.panel, weight=2)
+        main.add(right_column, weight=2)
+        self.player.on_orbit_loaded = self.orbit.set_orbit
+        self.player.on_frame = self.orbit.set_frame
 
         self._busy = False
         self.panel.refresh_catalog()
@@ -1929,6 +2270,70 @@ class SmileUviApp:
                 selected = self.data.select_samples(
                     products, start, samples, prefix,
                 )
+
+                orbit_track = None
+                if source == SOURCE_CNSA:
+                    orbit_note = (
+                        "Orbit unavailable: no NSSDC MEAS-ORBIT CDF "
+                        "covers the selected UTC day."
+                    )
+                else:
+                    orbit_note = (
+                        "Orbit unavailable: no ESA GSE OEM file covers "
+                        "the selected UTC day."
+                    )
+                try:
+                    if source == SOURCE_CNSA:
+                        orbit_products = (
+                            self.data.query_nssdc_orbit_products(
+                                session, start, end,
+                            )
+                        )
+                        orbit_product = select_nssdc_orbit_product(
+                            orbit_products, day,
+                        )
+                        if orbit_product is not None:
+                            orbit_file = (
+                                self.data.download_nssdc_orbit_product(
+                                    session, orbit_product, day,
+                                )
+                            )
+                            orbit_track = parse_nssdc_orbit_cdf(
+                                orbit_file, day,
+                            )
+                            orbit_note = (
+                                f"NSSDC orbit: "
+                                f"{orbit_product['filename']}"
+                            )
+                    else:
+                        orbit_products = self.data.query_orbit_products(
+                            session, start, end,
+                        )
+                        orbit_product = select_orbit_product(
+                            orbit_products, start, end,
+                        )
+                        if orbit_product is not None:
+                            orbit_file = (
+                                self.data.download_orbit_product(
+                                    session, orbit_product, day,
+                                )
+                            )
+                            orbit_track = parse_oem_orbit(
+                                orbit_file.read_text(encoding="utf-8"),
+                                day,
+                                orbit_product["filename"],
+                            )
+                            orbit_note = (
+                                f"ESA orbit: {orbit_product['filename']}"
+                            )
+                except (
+                    requests.RequestException,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    KeyError,
+                ) as orbit_error:
+                    orbit_note = f"Orbit unavailable: {orbit_error}"
 
                 cached = self.data.get_cached_files(
                     day, samples
@@ -2086,13 +2491,19 @@ class SmileUviApp:
                         "mag_height": layout["mag_height"],
                         "height": layout["height"],
                     }, handle)
+                orbit_meta = fdir / "orbit.json"
+                if orbit_track is None:
+                    orbit_meta.unlink(missing_ok=True)
+                else:
+                    with orbit_meta.open("w", encoding="utf-8") as handle:
+                        json.dump(orbit_track, handle)
 
             self.root.after(
                 0,
                 lambda: self.panel.set_status(
                     f"Download complete. "
                     f"{total_slots} slots, "
-                    f"{samples} frames rendered."
+                    f"{samples} frames rendered. {orbit_note}"
                 ),
             )
         except Exception as e:

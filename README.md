@@ -7,7 +7,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 1.11.1
+**Version:** 1.11.2
 
 ## Features
 
@@ -30,6 +30,19 @@ inspection.
   One shared scale is applied to both canvases, so their proportions are
   kept, both stay fully visible, and the box never crops its content while
   adapting to the window size.
+- **Visualize the orbit** in a 3D-style Earth panel above the right-hand
+  controls. With ESA selected, the app downloads the predictive GSE OEM orbit
+  file; with CNSA / NSSDC selected, it downloads that day's measured GSE CDF
+  orbit file when available. The satellite advances with the video and leaves
+  a bright trail along the orbit already travelled; the remaining orbit stays
+  dimmed for context. The changing UVI image is projected onto the globe and
+  the continents rotate through the day in sync. The display is illustrative
+  and not to scale. The MAG plot remains below the video on the left.
+  The default observer looks towards the northern auroral region and frames
+  the whole compressed orbit, keeping the Earth as large as the panel allows.
+  **Follow satellite** rotates the observer around the polar region with the
+  satellite; uncheck it to return to the stable view. Aurora highlights remain
+  luminous even on the shaded side of the globe.
 - **Catalogue** all previously generated videos with bulk delete.
 - **Choose the data source** from the top bar: the **ESA TAP server** on the
   left and the **CNSA / NSSDC archive** (`https://smile.nssdc.ac.cn`, the
@@ -49,6 +62,7 @@ inspection.
 | requests | ≥ 2.28 |
 | Pillow | ≥ 9.0 |
 | opencv-python | ≥ 4.5 |
+| cdflib | ≥ 1.2 |
 
 ## Installation
 
@@ -89,8 +103,9 @@ python smile_uvi.py
 
 1. Set the **Date**, **Number of frames**, **Video FPS**, and optional
    **Filename prefix** in the right-hand panel.
-2. Click **Download** to query the archive, fetch the PNGs, and render
-   the frames (UVI image + MAG plot, plus `frame_meta.json`).
+2. Click **Download** to query the selected archive, fetch the UVI and MAG
+   images, and automatically retrieve that archive's orbit file when
+   available. The frames and orbit metadata are prepared together.
 3. Click **Create Video** to encode the frames into an MP4; the layout file
    is copied next to it as `<video>.json`.
 4. **Refresh** rescans the catalog and **Delete** removes the checked
@@ -98,8 +113,17 @@ python smile_uvi.py
 5. The video loads automatically into the player on the left: UVI image on
    top, seek bar and Stop/Play/±5 buttons in the middle, MAG plot below — all
    inside a bordered box that rescales both images when the window changes.
+   The orbit view appears above the controls on the right and follows playback,
+   seeking, and frame skips.
 6. The **Video Catalog** lists all previously generated MP4s.
    Check boxes and click **Delete** to remove them.
+
+Videos created before orbit support have no orbit metadata. Run **Download**
+and **Create Video** again for that day to add its orbit track.
+
+NSSDC measured-orbit files can contain only part of a UTC day. In that case,
+the globe labels the available coverage and stops showing a current satellite
+position outside that interval instead of holding the last position.
 
 All data is stored under a local `data/` directory:
 
@@ -107,10 +131,17 @@ All data is stored under a local `data/` directory:
 data/
 └── YYYYMMDD/
     ├── originals/          # downloaded PNGs
-    ├── frames_Nsamples/    # rendered frames + frame_meta.json
+    ├── orbit/              # cached ESA OEM orbit files
+    ├── frames_Nsamples/    # frames + frame_meta.json + orbit.json
     ├── manifest_Nsamples.csv
     └── smile_uvi_YYYYMMDD_Nsamples_Ffps.mp4
 ```
+
+Orbit files are fetched from the [ESA SMILE auxiliary orbit archive](https://www.cosmos.esa.int/en/web/smile/orbit-attitude-and-auxiliary-files).
+Continent outlines use [Natural Earth 1:110m land data](https://github.com/martynafford/natural-earth-geojson), released under CC0.
+The visualization compresses orbital distances for legibility and does not
+geographically register the UVI quick-look image; it is intended as a
+visual context panel, not a scientific visualization.
 
 ## MAG (magnetometer) band
 

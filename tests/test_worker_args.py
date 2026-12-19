@@ -187,10 +187,10 @@ class TestWorkersNoTkVariableAccess(unittest.TestCase):
 
 
 class TestVersionBump(unittest.TestCase):
-    """__version__ must be 1.11.1 after this fix."""
+    """Check the current application version."""
 
     def test_version(self):
-        self.assertEqual(smile_uvi.__version__, "1.11.1")
+        self.assertEqual(smile_uvi.__version__, "1.11.2")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,149 @@
+# Scientific status and reproducibility
+
+## Scope
+
+This application provides orbital context and exploratory visualization of
+SMILE UVI quick-look images. It is **not a validated auroral geolocation,
+radiometric analysis or camera-calibration pipeline**.
+
+Experimental camera projection is **off by default** and requires explicit
+activation. A fitted camera is an inferred hypothesis, not an instrument
+calibration. A visually convincing result or low fitting residual does not
+establish geographic accuracy.
+
+## Measurements, derived quantities and hypotheses
+
+| Quantity | Origin and interpretation |
+| --- | --- |
+| ESA orbit | Predictive Earth-centred GSE OEM positions, in km. |
+| NSSDC orbit | `MEAS-ORBIT` CDF `POSITION_GSE`; displayed positions are interpolated from retained samples, not necessarily direct measurements at the image time. |
+| UTC | Catalogue UVI product `begin_time`, not a verified exposure midpoint. Missing-image slots use estimated slot centres, marked `~`; older metadata may not contain per-frame estimation flags. |
+| ATT X/Y/Z | `MEAS-ATT` `ATTITUDE_GSE` components, in degrees. The Euler sequence and optical interpretation are not independently verified; do not call them UVI roll/pitch/yaw. |
+| Quaternions | `Quaternion_GSE`, with verified `qx,qy,qz,qw` labels and GSE metadata; the direction of the frame rotation is not independently verified. |
+| Range | Euclidean distance from the satellite position to the Earth's centre. |
+| Altitude | Range minus 6371 km, using a sphere; not WGS84 ellipsoidal height. |
+| Sub-satellite latitude | Geocentric latitude of the satellite's Earth-fixed radial direction; not an aurora coordinate. |
+| Sub-satellite longitude | Earth-fixed longitude, east-positive, in the interval -180 to +180 degrees. |
+| Image ellipse eccentricity | A descriptor of an ellipse fitted to processed quick-look contrast, not the physical auroral oval's eccentricity or a unique camera inclination. |
+| Aurora footprint | Illustrative polar registration, or an explicitly unvalidated experimental ray projection using the assumptions below. |
+
+Displayed decimal places are formatting choices, **not uncertainty estimates**.
+Neither instrument uncertainties nor confidence intervals are currently supplied.
+
+## Time, interpolation and terrestrial orientation
+
+Time tags are interpreted as UTC. Position interpolation is piecewise linear;
+both predictive and measured retained-sample coverage and recorded invalid-sample
+gaps are respected. OEM samples at the next midnight are retained to bracket the
+day's last frames; a position is unavailable rather than frozen if no retained
+samples bracket its timestamp.
+Measured attitude angles are interpolated component-wise along the shorter
+angular path. This is not a full attitude interpolation or a verified Euler
+conversion. Camera projection instead uses shortest-path quaternion SLERP.
+No measured attitude is extrapolated beyond its coverage or across recorded
+invalid-sample gaps.
+
+The GSE basis is constructed in GCRS using the solar direction and ecliptic
+north of date, then transformed to ITRS using Astropy at the frame UTC.
+Astropy's bundled IERS tables are used with automatic downloads disabled.
+Earth-orientation accuracy therefore depends on table coverage; retain and
+investigate any warnings. This implementation has not been independently
+validated against an agency reference transformation.
+
+The globe uses a sphere and compressed orbital distances for readability.
+The observer is an artificial polar-view camera, **not the UVI instrument**.
+
+## Image processing and eccentricity
+
+Images are uniformly resized and padded onto a 512 by 512 canvas, preserving
+aspect ratio. Anisotropic resizing would change the fitted eccentricity.
+Processing includes grayscale conversion, a five-pixel median filter and
+local contrast obtained from Gaussian smoothing at sigma 1.5 and 12 pixels.
+Thresholds of 5 and 3, morphological closing and ellipse-fit residual checks
+select an oval candidate. Rows from 440 onwards are excluded to reduce caption
+contamination; this is a heuristic, not a calibrated image-geometry mask.
+
+For fitted semiaxes `a >= b > 0`, image ellipse eccentricity is
+`e = sqrt(1 - (b/a)^2)`. A circle has `e = 0`; elongated ellipses approach one.
+Projection, genuine auroral shape, missing arcs, contrast processing and fitting
+bias can all affect this value. Its uncertainty and detection bias are not yet
+quantified. A missing detection is reported, not replaced with an older oval.
+
+Only detected local-contrast emission is shown. Display colour and intensity
+are illustrative, not radiometrically calibrated auroral brightness.
+
+## Experimental fixed-camera model
+
+The model assumes:
+
+- a rigid camera at the satellite position, with one constant mounting rotation;
+- a spherical Earth of radius 6371 km;
+- a circular oval centred on the geographic north pole, at 70 degrees N;
+- an emission shell 110 km above the sphere;
+- pinhole optics, square pixels, a constant focal length and optical centre;
+- negligible optical distortion and no independent camera motion.
+
+These are **hypotheses**, not established UVI geometry. In particular, a real
+auroral oval need not be circular, fixed in geographic coordinates or at a
+single altitude.
+
+Up to 24 frames sampled across a video are considered. At least six with valid
+orbit, quaternion and ellipse data are required. The assumed three-dimensional
+circle is transformed into GSE at each frame UTC. A common mounting rotation,
+focal length and principal point are fitted jointly to the observed ellipses.
+Both quaternion rotation directions and four initial camera roll guesses are
+tried; choosing a better fit does not verify the agency's rotation convention.
+
+For projected points, let `rho` be radius in the observed ellipse's normalized
+coordinates. The residual is `min(a,b) * (rho - 1)`: an ellipse-scaled radial
+proxy expressed in normalized-image pixels, **not exact Euclidean pixel
+reprojection error**. SciPy least squares uses `soft_l1` loss with scale 3.
+Focal bounds are 100 to 20000 pixels, principal-point bounds -128 to 640 pixels,
+and solver termination is limited to 180 evaluations per initialization.
+
+Acceptance requires convergence, positive camera depth, median absolute proxy
+residual at most 5 pixels, 90th percentile at most 12 pixels, a focal estimate
+away from its bounds and a scaled-Jacobian singular-value ratio at least 1e-6.
+These are engineering rejection heuristics, **not statistically calibrated
+accuracy criteria**. A local conditioning check does not prove global uniqueness.
+
+Accepted candidates intersect emission-only pixel rays with the assumed shell.
+Only forward intersections at latitudes of at least 50 degrees N are retained.
+The shell coordinates are displayed on the spherical surface. Missing data or
+rejected fits preserve the illustrative polar band and report the reason.
+Preparing a candidate during Download does not enable its projection.
+
+## Evidence and requirements before scientific use
+
+Tests cover synthetic recovery of a known fixed mounting and focal length,
+ray/shell intersections, rejection of insufficient or locally ambiguous data,
+angle wrapping, coverage, aspect-ratio preservation and explicit projection
+opt-in. They establish implementation consistency, not validation with SMILE
+instrument truth. The tested real 2026-12-18 image sequence did not satisfy the
+fixed-camera/circular-oval consistency gate; its projection was rejected.
+
+Before claiming calibrated geolocation or geographic accuracy, obtain:
+
+1. UVI pixel-to-ray calibration and distortion coefficients.
+2. Exact quick-look resizing, cropping, projection and exposure-time geometry.
+3. Calibrated camera-to-spacecraft alignment and verified attitude conventions.
+4. A justified emission-height model and uncertainty propagation.
+5. Independent reference data and quantitative geolocation validation.
+
+For a paper, retain original PNG/OEM/CDF files, catalogue records, UTC metadata,
+fit observations and rejected-fit reasons. Video JSON metadata retains the
+orbit, measured attitude and accepted fit's frame indices, timestamps and
+normalized ellipses. Record the Git commit, any uncommitted changes, Python and
+dependency versions, IERS data version, selected agency and all processing
+settings. Current minimum dependency requirements are not an environment lock.
+Do not report the three-dimensional display as a measurement product.
+
+## Source and access references
+
+- [ESA auxiliary orbit and attitude files](https://www.cosmos.esa.int/web/smile/orbit-attitude-and-auxiliary-files)
+- [ESA archive tutorial and programmatic access](https://www.cosmos.esa.int/web/smile/archive-tutorial-and-programmatic-access)
+- [NSSDC SMILE archive](https://smile.nssdc.ac.cn)
+- [NSSDC data policy](https://smile.nssdc.ac.cn/policy)
+
+Respect archive access policies. Quick-look availability does not establish
+calibration, scientific suitability or unrestricted access to science data.

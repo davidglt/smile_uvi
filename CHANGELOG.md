@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.4] - 2026-12-19
+
+### Added
+
+- Automatically retrieve measured GSE attitude from ESA or NSSDC and retain it
+  with video metadata, respecting missing samples and coverage.
+- Show balanced, independently selectable telemetry blocks: UTC, altitude,
+  GSE coordinates, agency and orbit type on the left; sub-satellite coordinates,
+  range, image-oval eccentricity and measured attitude angles on the right.
+- Experimentally estimate a fixed camera from multiple image ovals, measured
+  quaternions, orbit and UTC. Apply emission-only shell projection only to
+  consistent, non-degenerate fits; report rejected fits and retain the polar
+  approximation otherwise.
+- Explain camera-fit assumptions, method, limits and missing calibrated data
+  in the scrollable note, without relabelling the measured attitude angles.
+- Keep unvalidated experimental projection off by default, clarify sub-satellite
+  coordinates and image ellipse eccentricity, and document scientific limits
+  and reproducibility requirements.
+
+### Changed
+
+- Emphasize the missing aurora geolocation requirements in bold in the
+  persistent note below the globe.
+- Require Pillow 10.1 for scalable overlay text and SciPy for camera fitting.
+
+### Fixed
+
+- Detect flattened, partial and faint UVI ovals in oblique views, checking
+  ellipse-fit quality rather than requiring a near-circular shape.
+- Preserve image aspect ratio when extracting ellipses and mark estimated
+  missing-image slot times in the telemetry.
+- Retain the OEM next-midnight sample and report positions outside either
+  predictive or measured retained coverage as unavailable instead of freezing.
+
 ## [1.11.3] - 2026-12-19
 
 ### Added
@@ -50,7 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the render loop of `_worker_download` was renamed to `source_img` to
   avoid shadowing the new `source` parameter.
 
-[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v1.11.3...HEAD
+[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v1.11.4...HEAD
+[1.11.4]: https://github.com/davidglt/smile_uvi/compare/v1.11.3...v1.11.4
 [1.11.3]: https://github.com/davidglt/smile_uvi/compare/v1.11.2...v1.11.3
 [1.11.2]: https://github.com/davidglt/smile_uvi/compare/v1.11.1...v1.11.2
 [1.11.1]: https://github.com/dragonit-es/smile_uvi/compare/v1.11...v1.11.1

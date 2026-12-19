@@ -7,25 +7,33 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-from PIL import Image
+import cv2
+from PIL import Image, ImageDraw
 from cdflib import cdfepoch, cdfwrite
+from scipy.spatial.transform import Rotation
 
-from smile_uvi import SmileUviData, VideoPlayerWidget
+from smile_uvi import SmileUviData, VideoPlayerWidget, SOURCE_CNSA
+from smile_camera import _look_at, camera_pixels_to_earth, fit_fixed_camera
 from smile_orbit import (
     _camera_basis,
     _aurora_emission,
+    _aurora_features,
     _earth_texture,
     _orbit_screen_points,
     _scene_geometry,
     _split_orbit_segments,
     _texture_with_aurora,
     earth_fixed_from_gse,
+    attitude_for_video_frame,
+    parse_attitude_cdf,
     parse_nssdc_orbit_cdf,
     parse_oem_orbit,
     position_for_video_frame,
     render_orbit_scene,
     select_nssdc_orbit_product,
     select_orbit_product,
+    select_attitude_product,
+    satellite_overlay_lines,
     video_frame_time,
 )
 
@@ -88,17 +96,23 @@ class TestOemOrbitParsing(unittest.TestCase):
 
         self.assertEqual(track["coordinate_frame"], "GSE")
         self.assertEqual(track["source_filename"], "daily.oem")
-        self.assertEqual(len(track["points"]), 2)
+        self.assertEqual(len(track["points"]), 3)
         self.assertEqual(track["points"][0][0], 0)
         self.assertEqual(track["points"][1][0], 43200)
+        self.assertEqual(track["points"][2][0], 86400)
         self.assertEqual(
             position_for_video_frame(track, 1, 3),
             (0.0, 100000.0, 20000.0),
         )
-        self.assertEqual(
+        np.testing.assert_allclose(
             position_for_video_frame(track, 2, 3),
-            (0.0, 100000.0, 20000.0),
+            (-100000 * 2 / 3, 100000 / 3, 20000 + 10000 * 2 / 3),
         )
+
+    def test_predictive_positions_are_not_frozen_outside_retained_coverage(self):
+        track = parse_oem_orbit(OEM_TEXT, date(2026, 12, 5))
+        track["points"] = track["points"][:2]
+        self.assertIsNone(position_for_video_frame(track, 2, 3))
 
     def test_rejects_an_unsupported_reference_frame(self):
         text = OEM_TEXT.replace("REF_FRAME = GSE", "REF_FRAME = J2000")
@@ -196,6 +210,207 @@ class TestNssdcOrbitParsing(unittest.TestCase):
         )
 
 
+class TestMeasuredAttitude(unittest.TestCase):
+    def test_selects_latest_attitude_from_either_catalogue(self):
+        for descriptor, version, begin in (
+            ("descriptor", "item_version", "begin_time"),
+            ("product_class", "file_version", "data_time"),
+        ):
+            products = [
+                {descriptor: "MEAS-ATT", version: "V01", begin: "2026-12-18"},
+                {descriptor: "MEAS-ATT", version: "V02", begin: "2026-12-18"},
+                {descriptor: "MEAS-ORBIT", version: "V99", begin: "2026-12-18"},
+                {descriptor: "MEAS-ATT", version: "V99", begin: "2026-12-19"},
+            ]
+            self.assertIs(select_attitude_product(products, date(2026, 12, 18)), products[1])
+
+    def test_parses_column_epochs_and_respects_angular_wrap_and_missing_data(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "attitude.cdf"
+            writer = cdfwrite.CDF(path, delete=True)
+            writer.write_var(
+                {
+                    "Variable": "EPOCH", "Data_Type": cdfwrite.CDF.CDF_TIME_TT2000,
+                    "Num_Elements": 1, "Rec_Vary": True, "Dim_Sizes": [1],
+                },
+                var_data=np.asarray(cdfepoch.compute_tt2000([
+                    [2026, 12, 18, 0, 0, second, 0, 0, 0]
+                    for second in (0, 10, 20, 30)
+                ])).reshape(-1, 1),
+            )
+            writer.write_var(
+                {
+                    "Variable": "ATTITUDE_GSE", "Data_Type": cdfwrite.CDF.CDF_DOUBLE,
+                    "Num_Elements": 1, "Rec_Vary": True, "Dim_Sizes": [3],
+                },
+                var_attrs={"COORDINATE_SYSTEM": "GSE", "UNITS": "degrees"},
+                var_data=np.array([
+                    [179, 20, 30], [-179, 30, 40], [-1e31] * 3, [-170, 40, 50],
+                ]),
+            )
+            writer.close()
+            attitude = parse_attitude_cdf(path, date(2026, 12, 18), "CNSA/NSSDC")
+        track = {
+            "date": "2026-12-18", "attitude": attitude,
+            "frame_times": [
+                "2026-12-18T00:00:05Z", "2026-12-18T00:00:20Z",
+                "2026-12-18T00:00:35Z",
+            ],
+        }
+        self.assertEqual(attitude_for_video_frame(track, 0, 3), (-180, 25, 35))
+        self.assertIsNone(attitude_for_video_frame(track, 1, 3))
+        self.assertIsNone(attitude_for_video_frame(track, 2, 3))
+        self.assertEqual(attitude["source_agency"], "CNSA/NSSDC")
+        self.assertIn("no Quaternion_GSE", attitude["quaternion_status"])
+
+    def test_nssdc_attitude_uses_attitude_catalogue_not_orbit_catalogue(self):
+        response = SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"success": True, "page": {"total": 1, "records": [{
+                "product_class": "MEAS-ATT", "file_name": "attitude.cdf",
+                "data_time": "2026-12-18", "file_version": "V01", "tsy_id": 477,
+            }]}},
+        )
+        with patch("requests.Session.post", return_value=response) as post:
+            import requests
+            with requests.Session() as session:
+                products = SmileUviData(Path("data")).query_attitude_products(
+                    session, datetime(2026, 12, 18), datetime(2026, 12, 19), SOURCE_CNSA
+                )
+        self.assertEqual(post.call_args.kwargs["data"]["aux_type"], "MAF")
+        self.assertEqual(products[0]["tsy_id"], 477)
+
+
+class TestSatelliteOverlay(unittest.TestCase):
+    def test_coordinates_use_physical_distance_and_earth_fixed_subpoint(self):
+        timestamp = datetime(2026, 12, 18, tzinfo=timezone.utc)
+        latitude, longitude = np.radians([30, 45])
+        fixed = 30000 * np.array([
+            np.cos(latitude) * np.cos(longitude),
+            np.cos(latitude) * np.sin(longitude), np.sin(latitude),
+        ])
+        position = earth_fixed_from_gse(timestamp).T @ fixed
+        track = {
+            "date": "2026-12-18", "frame_times": [timestamp.isoformat()],
+            "points": [[0, *position], [86400, *position]],
+            "source_agency": "ESA", "product_type": "PRED-ORBIT",
+            "attitude": {"points": [[0, 10, 20, 30], [86400, 10, 20, 30]]},
+        }
+        left, right = satellite_overlay_lines(track, 0, 1)
+        self.assertEqual(left[:2], ["00:00:00 UTC", "Alt ~23,629 km"])
+        self.assertEqual(left[-2:], ["Source: ESA", "Orbit: predictive"])
+        self.assertEqual(len(left), 7)
+        self.assertEqual(right, [
+            "Subsat lat (geoc.) +30.00 deg", "Subsat lon +45.00 deg", "Range 30,000 km",
+            "Eccentricity: no ellipse",
+            "ATT X +10.00 deg", "ATT Y +20.00 deg", "ATT Z +30.00 deg",
+        ])
+        self.assertEqual(len(right), 7)
+        selected_left, selected_right = satellite_overlay_lines(
+            track, 0, 1, {"x", "latitude", "attitude_z", "agency"}
+        )
+        self.assertEqual(selected_left, [f"X {position[0]:+,.0f} km", "Source: ESA"])
+        self.assertEqual(selected_right, [
+            "Subsat lat (geoc.) +30.00 deg", "ATT Z +30.00 deg",
+        ])
+        self.assertEqual(satellite_overlay_lines(track, 0, 1, set()), ([], []))
+
+    def test_image_ellipse_eccentricity_and_individual_visibility(self):
+        for axes, expected in (((100, 100), "0.000"), ((60, 100), "0.800")):
+            ellipse = ((250, 200), axes, 45)
+            left, right = satellite_overlay_lines(
+                {}, 0, 1, {"eccentricity"}, ellipse=ellipse
+            )
+            self.assertEqual(left, [])
+            self.assertEqual(right, [f"Eccentricity (image) {expected}"])
+            self.assertEqual(
+                satellite_overlay_lines({}, 0, 1, set(), ellipse=ellipse), ([], [])
+            )
+
+    def test_missing_coverage_is_not_shown_as_frozen_measured_values(self):
+        track = {
+            "date": "2026-12-18", "frame_times": ["2026-12-18T23:00:00Z"],
+            "points": [[0, 10000, 0, 0], [100, 20000, 0, 0]],
+            "product_type": "MEAS-ORBIT", "source_agency": "CNSA/NSSDC",
+            "attitude": {"points": [[0, 10, 20, 30], [100, 20, 30, 40]]},
+        }
+        left, right = satellite_overlay_lines(track, 0, 1, {"x", "attitude_x"})
+        self.assertEqual(left, ["X GSE: no data"])
+        self.assertEqual(right, ["ATT X: no data"])
+
+    def test_estimated_slot_time_is_marked_and_status_count_is_validated(self):
+        track = {
+            "date": "2026-12-18", "frame_times": ["2026-12-18T01:00:00Z"],
+            "frame_time_estimated": [True],
+        }
+        self.assertEqual(
+            satellite_overlay_lines(track, 0, 1, {"utc"}), (["~01:00:00 UTC"], [])
+        )
+        track["frame_time_estimated"] = []
+        with self.assertRaisesRegex(ValueError, "timestamp-status count"):
+            satellite_overlay_lines(track, 0, 1)
+
+
+class TestFixedCameraEstimate(unittest.TestCase):
+    @staticmethod
+    def _observations():
+        radius, latitude = 6481, np.radians(70)
+        phase = np.linspace(0, 2 * np.pi, 128, endpoint=False)
+        circle = radius * np.column_stack((
+            np.cos(latitude) * np.cos(phase),
+            np.cos(latitude) * np.sin(phase),
+            np.full_like(phase, np.sin(latitude)),
+        ))
+        mount = Rotation.from_euler("xyz", [7, -11, 13], degrees=True).as_matrix()
+        observations = []
+        for index in range(10):
+            position = np.array([
+                10000 + index * 1800, 8000 * np.sin(index * 0.7), 23000 + index * 700,
+            ], dtype=float)
+            camera_from_gse = (
+                Rotation.from_rotvec([0, 0, index * 0.2]).as_matrix()
+                @ _look_at(position, circle.mean(axis=0), np.array([0, 0, 1]))
+            )
+            body_from_gse = mount.T @ camera_from_gse
+            quaternion = Rotation.from_matrix(body_from_gse).as_quat()
+            projected = (circle - position) @ camera_from_gse.T
+            pixels = projected[:, :2] / projected[:, 2:] * 900 + [255, 240]
+            observations.append({
+                "position": position, "quaternion": quaternion,
+                "fixed_from_gse": np.eye(3),
+                "ellipse": cv2.fitEllipse(pixels.astype(np.float32)),
+                "pixels": pixels, "circle": circle,
+            })
+        return observations, mount
+
+    def test_recovers_fixed_alignment_and_projects_only_earth_intersections(self):
+        observations, mount = self._observations()
+        model = fit_fixed_camera(observations)
+        self.assertEqual(model["quaternion_direction"], "gse_to_body")
+        self.assertAlmostEqual(model["focal_px"], 900, delta=0.2)
+        np.testing.assert_allclose(model["camera_from_body"], mount, atol=0.001)
+        observation = observations[4]
+        pixels = np.vstack((observation["pixels"], [10000, 10000]))
+        latitude, longitude, valid = camera_pixels_to_earth(
+            model, observation["position"], observation["quaternion"], np.eye(3), pixels
+        )
+        self.assertTrue(np.all(valid[:-1]))
+        self.assertFalse(valid[-1])
+        np.testing.assert_allclose(latitude[:-1], 70, atol=0.02)
+        expected = np.degrees(np.arctan2(
+            observation["circle"][:, 1], observation["circle"][:, 0]
+        ))
+        delta = (longitude[:-1] - expected + 180) % 360 - 180
+        np.testing.assert_allclose(delta, 0, atol=0.02)
+
+    def test_rejects_insufficient_and_ambiguous_observations(self):
+        observations, _ = self._observations()
+        with self.assertRaisesRegex(ValueError, "at least 6"):
+            fit_fixed_camera(observations[:5])
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            fit_fixed_camera([observations[0]] * 6)
+
+
 class TestOrbitRendering(unittest.TestCase):
     @staticmethod
     def _uvi_oval():
@@ -215,6 +430,26 @@ class TestOrbitRendering(unittest.TestCase):
             np.asarray(_earth_texture(720, 360)),
         )
 
+    def test_ellipse_eccentricity_is_not_distorted_by_rectangular_images(self):
+        frame = Image.new("RGB", (320, 160), (20, 60, 100))
+        ImageDraw.Draw(frame).ellipse(
+            (100, 50, 220, 110), outline=(155, 200, 235), width=5
+        )
+        _, ellipse = _aurora_features(np.asarray(frame))
+        self.assertIsNotNone(ellipse)
+        axes = ellipse[1]
+        eccentricity = np.sqrt(1 - (min(axes) / max(axes)) ** 2)
+        self.assertAlmostEqual(eccentricity, np.sqrt(0.75), delta=0.03)
+
+    def test_experimental_projection_requires_explicit_opt_in(self):
+        with patch("smile_orbit._estimated_aurora_emission", return_value=None) as projection:
+            render_orbit_scene(None, {}, 0, 1, (340, 360))
+            projection.assert_not_called()
+            render_orbit_scene(
+                None, {}, 0, 1, (340, 360), experimental_projection=True
+            )
+            projection.assert_called_once()
+
     def test_oval_maps_only_to_a_circumpolar_band(self):
         emission = _aurora_emission(self._uvi_oval(), 720, 360)
         latitude = np.linspace(90, -90, 360)
@@ -223,6 +458,30 @@ class TestOrbitRendering(unittest.TestCase):
             np.count_nonzero(emission[(latitude >= 82) | (latitude <= 58)]), 0
         )
         np.testing.assert_allclose(emission[:, 0], emission[:, -1], atol=1e-5)
+
+    def test_flattened_and_partial_ovals_remain_visible(self):
+        y, x = np.indices((512, 512))
+        angle = np.radians(35)
+        dx, dy = x - 270, y - 210
+        oval_x = dx * np.cos(angle) + dy * np.sin(angle)
+        oval_y = -dx * np.sin(angle) + dy * np.cos(angle)
+        radius = np.sqrt((oval_x / 110) ** 2 + (oval_y / 22) ** 2)
+        oval = (radius > 0.82) & (radius < 1.18)
+        for partial in (False, True):
+            frame = np.full((512, 512, 3), (20, 60, 100), dtype=np.uint8)
+            visible = oval & ((oval_x < 60) if partial else True)
+            frame[visible] = (155, 200, 235)
+            emission = _aurora_emission(frame, 720, 360)
+            with self.subTest(partial=partial):
+                self.assertGreater(np.count_nonzero(emission > 0.1), 500)
+
+    def test_planet_limb_without_aurora_is_not_projected(self):
+        frame = Image.new("RGB", (512, 512), (20, 60, 100))
+        ImageDraw.Draw(frame).arc(
+            (8, 8, 502, 502), -70, 70, fill=(210, 240, 255), width=6
+        )
+        emission = _aurora_emission(np.asarray(frame), 720, 360)
+        self.assertEqual(np.count_nonzero(emission), 0)
 
     def test_earth_longitudes_follow_utc_in_the_gse_frame(self):
         noon = earth_fixed_from_gse(
@@ -368,11 +627,15 @@ class TestVideoOrbitSidecar(unittest.TestCase):
                 frames_dir / "frame_000000.png"
             )
             frame_times = ["2026-12-05T00:00:10+00:00"]
+            camera_model = {"frames_used": 6, "median_error_px": 1.2}
             (frames_dir / "frame_meta.json").write_text(
                 json.dumps({
                     "split": 2,
                     "date": "2026-12-05",
                     "frame_times": frame_times,
+                    "frame_time_estimated": [False],
+                    "camera_model": camera_model,
+                    "camera_status": "Experimental camera candidate prepared.",
                 }),
                 encoding="utf-8",
             )
@@ -383,6 +646,10 @@ class TestVideoOrbitSidecar(unittest.TestCase):
             }
             (frames_dir / "orbit.json").write_text(
                 json.dumps(orbit), encoding="utf-8"
+            )
+            attitude = {"points": [[0, 10, 20, 30], [86400, 20, 30, 40]]}
+            (frames_dir / "attitude.json").write_text(
+                json.dumps(attitude), encoding="utf-8"
             )
             video_path = root / "smile_uvi_20261205_1samples_1fps.mp4"
 
@@ -397,9 +664,13 @@ class TestVideoOrbitSidecar(unittest.TestCase):
                 )
             )
             self.assertEqual(sidecar["orbit"], orbit)
+            self.assertEqual(sidecar["attitude"], attitude)
             self.assertEqual(sidecar["frame_times"], frame_times)
             player = SimpleNamespace()
             VideoPlayerWidget._load_frame_split(player, video_path)
+            self.assertEqual(player._orbit_track["attitude"], attitude)
+            self.assertEqual(player._orbit_track["camera_model"], camera_model)
+            self.assertEqual(player._orbit_track["frame_time_estimated"], [False])
             self.assertEqual(
                 video_frame_time(player._orbit_track, 0, 1),
                 datetime(2026, 12, 5, 0, 0, 10, tzinfo=timezone.utc),

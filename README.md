@@ -7,7 +7,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 1.11.3
+**Version:** 1.11.4
 
 ## Features
 
@@ -45,6 +45,19 @@ inspection.
   **Follow satellite** rotates the observer around the polar region with the
   satellite; uncheck it to return to the stable view. Aurora highlights remain
   luminous even on the shaded side of the globe.
+- **Display satellite telemetry** in two balanced blocks below the globe:
+  UTC, approximate altitude, GSE X/Y/Z (km), agency and orbit type on the left;
+  geocentric sub-satellite latitude/longitude, Earth-centre distance, image-oval
+  eccentricity and measured GSE attitude X/Y/Z angles on the right. Individual
+  checks between the image and note show or hide each value without resetting
+  playback. **Download** also retrieves the selected agency's `MEAS-ATT` CDF.
+- **Estimate a fixed camera**, experimentally, from several image ovals and
+  measured quaternions. Only sufficiently consistent fits are used for
+  emission-only ray projection; otherwise the illustrative polar band remains.
+  The scrollable note documents the assumptions, method, fit status and missing
+  calibrated data, with the missing requirements in bold.
+  **Experimental projection (unvalidated)** is off by default; preparing a
+  camera fit does not activate it.
 - **Catalogue** all previously generated videos with bulk delete.
 - **Choose the data source** from the top bar: the **ESA TAP server** on the
   left and the **CNSA / NSSDC archive** (`https://smile.nssdc.ac.cn`, the
@@ -62,10 +75,11 @@ inspection.
 |---|---|
 | Python | ≥ 3.9 |
 | requests | ≥ 2.28 |
-| Pillow | ≥ 9.0 |
+| Pillow | ≥ 10.1 |
 | opencv-python | ≥ 4.5 |
 | cdflib | ≥ 1.2 |
 | astropy | ≥ 5.3 |
+| scipy | ≥ 1.10 |
 
 ## Installation
 
@@ -107,8 +121,9 @@ python smile_uvi.py
 1. Set the **Date**, **Number of frames**, **Video FPS**, and optional
    **Filename prefix** in the right-hand panel.
 2. Click **Download** to query the selected archive, fetch the UVI and MAG
-   images, and automatically retrieve that archive's orbit file when
-   available. The frames and orbit metadata are prepared together.
+   images, and automatically retrieve that archive's orbit and measured-attitude
+   files when available. Frames, telemetry and the experimental camera estimate
+   are prepared together.
 3. Click **Create Video** to encode the frames into an MP4; the layout file
    is copied next to it as `<video>.json`.
 4. **Refresh** rescans the catalog and **Delete** removes the checked
@@ -124,12 +139,16 @@ python smile_uvi.py
 Videos created before orbit support have no orbit metadata. Run **Download**
 and **Create Video** again for that day to add its orbit track.
 Regenerate older videos to record each selected UVI product's observation UTC.
+Run **Download** and **Create Video** again to add measured attitude and attempt
+the multi-frame camera fit. Existing videos without these data retain the polar
+approximation. Missing orbit/attitude coverage is shown as unavailable, never as
+the last measured value.
 Without those timestamps, the player estimates the time from sampling-slot
 centres. Astropy uses its bundled IERS tables without automatic downloads;
 Earth-orientation precision depends on their coverage.
 
 NSSDC measured-orbit files can contain only part of a UTC day. In that case,
-the globe labels the available coverage and stops showing a current satellite
+the globe stops showing a current satellite
 position outside that interval instead of holding the last position.
 
 All data is stored under a local `data/` directory:
@@ -138,8 +157,9 @@ All data is stored under a local `data/` directory:
 data/
 └── YYYYMMDD/
     ├── originals/          # downloaded PNGs
-    ├── orbit/              # cached ESA OEM orbit files
-    ├── frames_Nsamples/    # frames + frame_meta.json + orbit.json
+    ├── orbit/              # cached ESA OEM or NSSDC measured-orbit CDF
+    ├── attitude/           # cached ESA or NSSDC MEAS-ATT CDF
+    ├── frames_Nsamples/    # frames + frame_meta.json + orbit.json + attitude.json
     ├── manifest_Nsamples.csv
     └── smile_uvi_YYYYMMDD_Nsamples_Ffps.mp4
 ```
@@ -147,14 +167,38 @@ data/
 Orbit files are fetched from the [ESA SMILE auxiliary orbit archive](https://www.cosmos.esa.int/en/web/smile/orbit-attitude-and-auxiliary-files).
 Continent outlines use [Natural Earth 1:110m land data](https://github.com/martynafford/natural-earth-geojson), released under CC0.
 The visualization compresses orbital distances for legibility and does not
-geographically register the UVI quick-look image; it is intended as a
+provide calibrated geolocation of the UVI quick-look image; it is intended as a
 visual context panel, not a scientific visualization.
 
-Only local-contrast emission from the detected oval is mapped to the polar
-band: the quick-look's deep-space background, planet limb and captions are not
+Only local-contrast emission from the detected oval is mapped: the quick-look's
+deep-space background, planet limb and captions are not
 copied onto the Earth. Its approximate latitude (~70 degrees north), longitude
 registration and cyan display colour must not be interpreted as measurements.
 When no oval can be resolved, the view reports that instead of drawing one.
+
+The experimental camera fit assumes a rigid camera at the satellite position,
+a spherical Earth of radius 6371 km, a circular oval centred on the geographic
+north pole at 70 degrees N and 110 km emission altitude, and pinhole optics with
+square pixels and no distortion. At least six usable frames (up to 24 sampled
+across the video) constrain one mounting rotation, focal length and optical
+centre using orbit positions, observation UTC, measured `Quaternion_GSE` and
+fitted image ellipses. Both quaternion rotation directions are tried because the
+convention is not independently verified. Accepted fits intersect emission-only
+pixel rays with the assumed shell; these footprints remain approximate.
+
+Fits must converge, have positive depth and sufficiently independent geometry,
+and satisfy median residual ≤5 px and 90th-percentile residual ≤12 px in
+512-pixel normalized images. These checks measure consistency with the model,
+**not geographic accuracy**. Incompatible ovals, ambiguous geometry or missing
+data preserve the polar approximation and report the reason. Do not interpret
+an accepted fit as camera calibration or validation of a circular physical oval.
+
+**Image ellipse eccentricity** is the current image ellipse's dimensionless eccentricity,
+`sqrt(1 - (b/a)^2)` for semiaxes `a >= b`: zero is circular, values near one
+are elongated. It is not the physical aurora's eccentricity or a unique
+measurement of camera inclination. Attitude labels remain measured GSE X/Y/Z,
+not UVI roll/pitch/yaw. Latitude is geocentric on the displayed spherical Earth;
+altitude is Earth-centre distance minus 6371 km, not a precise WGS84 height.
 
 Accurate aurora geolocation additionally requires UVI's pixel-to-ray
 calibration (including distortion and quick-look resizing/cropping), the
@@ -164,9 +208,19 @@ an emission-height model. A public ESA `MEAS-ATT` file was verified to contain
 The [ESA archive guide](https://www.cosmos.esa.int/web/smile/archive-tutorial-and-programmatic-access)
 documents the one-year proprietary period for science data and cautions against
 scientific use of quick-look plots. No usable UVI calibration coefficients or
-camera alignment were found during this investigation; geographic registration
-of the aurora remains unimplemented. A persistent note below the globe lists
-these requirements and identifies the current aurora as approximate.
+camera alignment were found during this investigation; calibrated geographic
+registration remains unavailable. The persistent note below the globe lists
+these requirements in bold, explains the assumptions and use of available data,
+and identifies the current aurora as approximate.
+The illustrative detector accepts flattened and partial ovals viewed obliquely,
+and checks ellipse-fit quality to reject noise. It uses only the current frame's
+visible signal; it does not retain an older aurora or fill in unseen arcs.
+
+For scientific terminology, interpolation details, assumptions, rejection
+criteria, reproducibility and the remaining validation requirements, read
+[Scientific status and reproducibility](docs/scientific-method.md).
+This visualization is not a scientifically validated geolocation or radiometry
+pipeline. Experimental projection requires explicit opt-in.
 
 ## MAG (magnetometer) band
 

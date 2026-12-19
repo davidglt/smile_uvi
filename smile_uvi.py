@@ -23,12 +23,14 @@ import requests
 import tkinter as tk
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
 from requests.adapters import HTTPAdapter
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, font as tkfont
 from urllib3.util.retry import Retry
 
 from smile_orbit import parse_oem_orbit, render_orbit_scene
 from smile_orbit import parse_nssdc_orbit_cdf, select_nssdc_orbit_product
-from smile_orbit import select_orbit_product
+from smile_orbit import fit_camera_for_video, normalize_uvi_frame
+from smile_orbit import parse_attitude_cdf, select_attitude_product
+from smile_orbit import OVERLAY_PARAMETERS, select_orbit_product
 from smile_sampling import DAY_SECONDS, parse_timestamp, select_samples
 
 
@@ -40,7 +42,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "1.11.3"
+__version__ = "1.11.4"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -623,6 +625,13 @@ class SmileUviData:
 
     def query_nssdc_orbit_products(self, session, start, end) -> list:
         """Query NSSDC for measured GSE orbit CDF files in a UTC range."""
+        return self._query_nssdc_auxiliary_products(
+            session, start, end, "MOF", "MEAS-ORBIT"
+        )
+
+    def _query_nssdc_auxiliary_products(
+        self, session, start, end, auxiliary_type, descriptor
+    ) -> list:
         products = []
         offset = 0
 
@@ -630,7 +639,7 @@ class SmileUviData:
             response = session.post(
                 NSSDC_AUXILIARY_LIST_URL,
                 data={
-                    "aux_type": "MOF",
+                    "aux_type": auxiliary_type,
                     "limit": str(NSSDC_PAGE_LIMIT),
                     "start": str(offset),
                     "order": "data_time",
@@ -646,13 +655,13 @@ class SmileUviData:
                 payload = response.json()
             except ValueError as exc:
                 raise RuntimeError(
-                    "Unexpected NSSDC orbit response:\n"
+                    f"Unexpected NSSDC {descriptor} response:\n"
                     + response.text[:1500]
                 ) from exc
 
             if not payload.get("success", True):
                 raise RuntimeError(
-                    f"NSSDC orbit service error code "
+                    f"NSSDC {descriptor} service error code "
                     f"{payload.get('errorCode')}"
                 )
 
@@ -669,7 +678,7 @@ class SmileUviData:
                 }
                 for record in records
                 if (record.get("product_class") or "").upper()
-                == "MEAS-ORBIT"
+                == descriptor
             )
 
             total = int(page.get("total") or 0)
@@ -678,7 +687,7 @@ class SmileUviData:
                 break
             if offset >= MAX_RECORDS:
                 raise RuntimeError(
-                    "Possible NSSDC orbit result truncation. "
+                    f"Possible NSSDC {descriptor} result truncation. "
                     "Refine the query."
                 )
 
@@ -1056,6 +1065,10 @@ class SmileUviData:
                 if orbit_meta.is_file():
                     with orbit_meta.open(encoding="utf-8") as handle:
                         video_meta["orbit"] = json.load(handle)
+                attitude_meta = frames_dir / "attitude.json"
+                if attitude_meta.is_file():
+                    with attitude_meta.open(encoding="utf-8") as handle:
+                        video_meta["attitude"] = json.load(handle)
                 sidecar = destination.with_suffix(".json")
                 sidecar_part = sidecar.with_name(
                     sidecar.name + ".part"
@@ -1073,15 +1086,29 @@ class SmileUviData:
 
     def query_orbit_products(self, session, start, end) -> list:
         """Query ESA for GSE OEM orbit files spanning a UTC day."""
+        return self._query_esa_auxiliary_products(
+            session, start, end, ("PRED-ORBIT-GSE", "PRED-ORBIT-LT-GSE")
+        )
+
+    def query_attitude_products(self, session, start, end, source) -> list:
+        if source == SOURCE_CNSA:
+            return self._query_nssdc_auxiliary_products(
+                session, start, end, "MAF", "MEAS-ATT"
+            )
+        return self._query_esa_auxiliary_products(
+            session, start, end, ("MEAS-ATT",)
+        )
+
+    def _query_esa_auxiliary_products(self, session, start, end, descriptors):
         start_text = start.strftime("%Y-%m-%dT%H:%M:%S")
         end_text = end.strftime("%Y-%m-%dT%H:%M:%S")
+        descriptor_list = ", ".join(adql_string(value) for value in descriptors)
         query = f"""
             SELECT filepath, filename, begin_time, end_time,
                    descriptor, item_version
             FROM smile.v_data_file_latest
             WHERE data_item_type = 'AUXILIARY'
-              AND descriptor IN ('PRED-ORBIT-GSE',
-                                 'PRED-ORBIT-LT-GSE')
+              AND descriptor IN ({descriptor_list})
               AND begin_time < {adql_string(end_text)}
               AND end_time >= {adql_string(start_text)}
             ORDER BY begin_time DESC, filename ASC
@@ -1107,7 +1134,7 @@ class SmileUviData:
         }
         if not required.issubset(reader.fieldnames or []):
             raise RuntimeError(
-                "Unexpected orbit TAP response:\n" + response.text[:1500]
+                "Unexpected auxiliary TAP response:\n" + response.text[:1500]
             )
         return list(reader)
 
@@ -1173,6 +1200,18 @@ class SmileUviData:
         self, session, product, day: date
     ) -> Path:
         """Download and cache a single NSSDC measured-orbit CDF file."""
+        return self._download_cdf_auxiliary_product(
+            session, product, day, SOURCE_CNSA, "orbit", parse_nssdc_orbit_cdf
+        )
+
+    def download_attitude_product(self, session, product, day, source) -> Path:
+        return self._download_cdf_auxiliary_product(
+            session, product, day, source, "attitude", parse_attitude_cdf
+        )
+
+    def _download_cdf_auxiliary_product(
+        self, session, product, day, source, kind, parser
+    ) -> Path:
         filename = product["filename"]
         if (
             not filename
@@ -1181,24 +1220,35 @@ class SmileUviData:
             or ":" in filename
             or filename in {".", ".."}
         ):
-            raise RuntimeError(f"Unexpected orbit filename: {filename!r}")
-        if not product.get("tsy_id"):
+            raise RuntimeError(f"Unexpected {kind} filename: {filename!r}")
+        if source == SOURCE_CNSA and not product.get("tsy_id"):
             raise RuntimeError(
-                f"NSSDC orbit product has no download ID: {filename}"
+                f"NSSDC {kind} product has no download ID: {filename}"
             )
 
-        orbit_dir = self.day_dir(day) / "orbit"
-        orbit_dir.mkdir(parents=True, exist_ok=True)
-        destination = orbit_dir / filename
+        auxiliary_dir = self.day_dir(day) / kind
+        auxiliary_dir.mkdir(parents=True, exist_ok=True)
+        destination = auxiliary_dir / filename
         if destination.is_file():
-            parse_nssdc_orbit_cdf(destination, day)
+            parser(destination, day)
             return destination
 
+        if source == SOURCE_CNSA:
+            url = NSSDC_AUXILIARY_DOWNLOAD_URL
+            params = {"tsy_id": product["tsy_id"]}
+        else:
+            url = f"{BASE_URL}/data"
+            query = f"""
+                SELECT filepath, filename FROM smile.v_data_file
+                WHERE filepath = {adql_string(product["filepath"])}
+                  AND filename = {adql_string(filename)}
+            """
+            params = {"retrieval_type": "PRODUCT", "QUERY": query}
         temporary = destination.with_name(destination.name + ".part")
         try:
             with session.get(
-                NSSDC_AUXILIARY_DOWNLOAD_URL,
-                params={"tsy_id": product["tsy_id"]},
+                url,
+                params=params,
                 stream=True,
                 timeout=(30, 300),
             ) as response:
@@ -1209,7 +1259,7 @@ class SmileUviData:
                     ):
                         if chunk:
                             output.write(chunk)
-            parse_nssdc_orbit_cdf(temporary, day)
+            parser(temporary, day)
             temporary.replace(destination)
             return destination
         finally:
@@ -1529,6 +1579,19 @@ class VideoPlayerWidget(ttk.Frame):
                 self._orbit_track = dict(self._orbit_track or {"points": []})
                 self._orbit_track["date"] = meta["date"]
                 self._orbit_track["frame_times"] = meta.get("frame_times")
+                self._orbit_track["frame_time_estimated"] = meta.get("frame_time_estimated")
+            if self._orbit_track is not None:
+                self._orbit_track["attitude"] = meta.get("attitude")
+                self._orbit_track["attitude_status"] = meta.get(
+                    "attitude_status", "Attitude: regenerate video to load"
+                )
+                self._orbit_track["source_agency"] = meta.get(
+                    "source_agency", self._orbit_track.get("source_agency", "ESA")
+                )
+                self._orbit_track["camera_model"] = meta.get("camera_model")
+                self._orbit_track["camera_status"] = meta.get(
+                    "camera_status", "Camera estimate: Download and Create Video again to fit."
+                )
         except (OSError, ValueError, KeyError, TypeError):
             self._split = 0
             self._orbit_track = None
@@ -1747,6 +1810,7 @@ class OrbitGlobeWidget(ttk.Frame):
         self._frame_count = 0
         self._photo = None
         self._follow_satellite = tk.BooleanVar(value=False)
+        self._experimental_projection = tk.BooleanVar(value=False)
         view_controls = ttk.Frame(self)
         view_controls.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(view_controls, text="Aurora view").pack(side=tk.LEFT)
@@ -1756,18 +1820,99 @@ class OrbitGlobeWidget(ttk.Frame):
             variable=self._follow_satellite,
             command=self._redraw,
         ).pack(side=tk.RIGHT)
-        self.geolocation_note = ttk.Label(
-            self,
-            text=(
-                "Aurora is approximate, not geolocated. Real registration "
-                "requires UVI pixel-to-ray/distortion calibration, PNG "
-                "geometry, camera-to-spacecraft alignment, verified attitude "
-                "conventions, and an auroral emission-height model."
-            ),
+        ttk.Checkbutton(
+            self, text="Experimental projection (unvalidated)",
+            variable=self._experimental_projection, command=self._redraw,
+        ).pack(fill=tk.X, pady=(0, 4))
+        note_frame = ttk.Frame(self)
+        note_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
+        self.geolocation_intro = ttk.Label(
+            note_frame,
+            text="Aurora is approximate, not geolocated. No fitted camera loaded.",
             wraplength=320,
             justify=tk.LEFT,
         )
-        self.geolocation_note.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
+        self.geolocation_intro.pack(fill=tk.X)
+        self._note_font = tkfont.nametofont("TkDefaultFont").copy()
+        self._note_font.configure(weight="bold")
+        note_body = ttk.Frame(note_frame)
+        note_body.pack(fill=tk.X)
+        self.geolocation_note = tk.Text(
+            note_body, height=7, width=1, wrap=tk.WORD,
+            font="TkDefaultFont", borderwidth=0, highlightthickness=0,
+            background=ttk.Style().lookup("TFrame", "background"),
+        )
+        self.geolocation_note.tag_configure("missing", font=self._note_font)
+        self.geolocation_note.insert(tk.END, "Missing for calibrated geolocation:\n")
+        self.geolocation_note.insert(tk.END, (
+            "UVI pixel-to-ray/distortion calibration, PNG geometry, calibrated "
+            "camera-to-spacecraft alignment, verified attitude conventions, "
+            "and an auroral emission-height model.\n\n"
+        ), "missing")
+        self.geolocation_note.insert(tk.END, (
+            "Assumptions: the camera is rigidly fixed to the satellite and shares "
+            "its position; the Earth is spherical (6371 km radius); a circular "
+            "oval is centred on the geographic north "
+            "pole at about 70 deg N and 110 km altitude; optics use a pinhole "
+            "model with square pixels and no distortion. These are hypotheses, "
+            "not measured camera calibration or a perfect physical auroral oval.\n\n"
+            "Scientific status: experimental projection is OFF by default and "
+            "requires explicit activation above. This is a visualization tool, "
+            "not a scientifically validated geolocation or radiometry pipeline.\n\n"
+            "Use of data: orbit positions and UTC orient the Earth. Measured GSE "
+            "quaternions and image ellipses from at least 6 frames jointly estimate "
+            "one fixed camera alignment, focal length and optical centre. Both "
+            "quaternion rotation directions are tested because the convention "
+            "is not independently verified. Accepted fits project only detected "
+            "auroral emission along camera rays onto the assumed emission shell, "
+            "instead of placing each image oval arbitrarily around the pole.\n\n"
+            "Fit limits: median ellipse-scaled radial residual proxy <=5 px "
+            "and 90th percentile <=12 px "
+            "in 512-pixel normalized images, positive camera depth and a "
+            "locally non-degenerate fit. These engineering thresholds are not "
+            "statistically calibrated. Residuals indicate agreement with these "
+            "assumptions, NOT geographic accuracy. Missing coverage, an "
+            "ambiguous fit or incompatible ovals retain the illustrative polar "
+            "band and are reported above.\n\n"
+            "Image ellipse eccentricity = sqrt(1 - (b/a)^2), a >= b: 0 is circular and values "
+            "near 1 are elongated. This is the observed IMAGE ellipse, not "
+            "the physical aurora's eccentricity or a unique camera inclination.\n\n"
+            "Telemetry: latitude/longitude refer to the sub-satellite point, "
+            "NOT the aurora. Latitude is geocentric on the spherical Earth; "
+            "longitude is Earth-fixed and east-positive. Altitude is range "
+            "minus 6371 km, not WGS84 height. Orbit positions are linearly "
+            "interpolated; ATT X/Y/Z are interpolated component angles, not "
+            "camera roll/pitch/yaw. Quaternions use shortest-path SLERP. UTC "
+            "uses the catalogue product start time, not a verified exposure "
+            "midpoint; '~' denotes an estimated sampling-slot centre. Image "
+            "normalization preserves aspect ratio. No uncertainty bounds or "
+            "radiometric calibration are provided.\n\n"
+            "This combines available measurements to seek a more physically "
+            "consistent representation, but does not establish true geolocation. "
+            "The missing calibrated data listed in bold remain necessary "
+            "to validate a real model."
+        ))
+        self.geolocation_note.configure(state=tk.DISABLED)
+        note_scroll = ttk.Scrollbar(
+            note_body, orient=tk.VERTICAL, command=self.geolocation_note.yview
+        )
+        self.geolocation_note.configure(yscrollcommand=note_scroll.set)
+        note_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.geolocation_note.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        parameter_controls = ttk.Frame(self)
+        parameter_controls.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
+        self._visible_parameters = {}
+        for index, (key, label) in enumerate(OVERLAY_PARAMETERS):
+            variable = tk.BooleanVar(value=True)
+            self._visible_parameters[key] = variable
+            ttk.Checkbutton(
+                parameter_controls,
+                text=label,
+                variable=variable,
+                command=self._redraw,
+            ).grid(row=index // 2, column=index % 2, sticky=tk.W)
+        for column in range(2):
+            parameter_controls.columnconfigure(column, weight=1)
         self.canvas = tk.Canvas(
             self,
             bg="#040816",
@@ -1791,10 +1936,20 @@ class OrbitGlobeWidget(ttk.Frame):
         self._redraw()
 
     def _on_configure(self, event):
-        self.geolocation_note.configure(wraplength=max(120, event.width - 12))
+        wraplength = max(120, event.width - 12)
+        self.geolocation_intro.configure(wraplength=wraplength)
         self._redraw()
 
     def _redraw(self):
+        status = (self._track or {}).get("camera_status", "No fitted camera loaded.")
+        mode = (
+            "EXPERIMENTAL, unvalidated projection ON."
+            if self._experimental_projection.get()
+            else "Illustrative view. Experimental projection OFF."
+        )
+        note = f"{mode} {status}"
+        if self.geolocation_intro.cget("text") != note:
+            self.geolocation_intro.configure(text=note)
         width = max(160, self.canvas.winfo_width())
         height = max(160, self.canvas.winfo_height())
         image = render_orbit_scene(
@@ -1804,6 +1959,11 @@ class OrbitGlobeWidget(ttk.Frame):
             self._frame_count,
             (width, height),
             follow_satellite=self._follow_satellite.get(),
+            experimental_projection=self._experimental_projection.get(),
+            visible_parameters={
+                key for key, variable in self._visible_parameters.items()
+                if variable.get()
+            },
         )
         self._photo = ImageTk.PhotoImage(image)
         self.canvas.delete("all")
@@ -2352,6 +2512,25 @@ class SmileUviApp:
                 ) as orbit_error:
                     orbit_note = f"Orbit unavailable: {orbit_error}"
 
+                attitude_track = None
+                attitude_note = "Attitude unavailable: no MEAS-ATT product for this day."
+                try:
+                    attitude_products = self.data.query_attitude_products(
+                        session, start, end, source
+                    )
+                    attitude_product = select_attitude_product(attitude_products, day)
+                    if attitude_product is not None:
+                        attitude_file = self.data.download_attitude_product(
+                            session, attitude_product, day, source
+                        )
+                        agency = "CNSA/NSSDC" if source == SOURCE_CNSA else "ESA"
+                        attitude_track = parse_attitude_cdf(attitude_file, day, agency)
+                        attitude_note = f"Attitude: {attitude_product['filename']}"
+                except (
+                    requests.RequestException, OSError, RuntimeError, ValueError, KeyError,
+                ) as attitude_error:
+                    attitude_note = f"Attitude unavailable: {attitude_error}"
+
                 cached = self.data.get_cached_files(
                     day, samples
                 )
@@ -2456,6 +2635,7 @@ class SmileUviApp:
                 )
 
                 frame_times = []
+                frame_time_estimated = []
                 for slot in range(samples):
                     slot_start = start + timedelta(
                         seconds=(
@@ -2473,6 +2653,7 @@ class SmileUviApp:
                         if product else slot_start + (slot_end - slot_start) / 2
                     )
                     frame_times.append(frame_time.isoformat())
+                    frame_time_estimated.append(product is None)
                     source_img = None
                     if product:
                         src_path = (
@@ -2506,6 +2687,40 @@ class SmileUviApp:
                         ),
                     )
 
+                camera_model = None
+                camera_note = "Camera estimate unavailable: orbit or MEAS-ATT is missing."
+                if attitude_track is not None and not attitude_track.get("quaternions"):
+                    camera_note = (
+                        "Camera estimate unavailable: "
+                        + attitude_track.get("quaternion_status", "no measured GSE quaternions.")
+                    )
+                elif orbit_track is not None and attitude_track is not None:
+                    context = dict(orbit_track)
+                    context.update(frame_times=frame_times, attitude=attitude_track)
+                    fit_slots = sorted(selected)
+                    fit_slots = [
+                        fit_slots[index] for index in np.linspace(
+                            0, len(fit_slots) - 1, min(len(fit_slots), 24), dtype=int
+                        )
+                    ]
+                    fit_frames = []
+                    for index in fit_slots:
+                        with Image.open(fdir / f"frame_{index:06d}.png") as image:
+                            frame = image.crop((0, 0, layout["width"], layout["uvi_height"]))
+                            fit_frames.append((
+                                index, normalize_uvi_frame(np.asarray(frame))
+                            ))
+                    self.root.after(
+                        0, lambda: self.panel.set_status("Estimating fixed camera from several frames...")
+                    )
+                    try:
+                        camera_model = fit_camera_for_video(context, fit_frames)
+                        camera_note = (
+                            f"Camera estimate: {camera_model['frames_used']} frames, "
+                            f"median {camera_model['median_error_px']:.1f} px (not geographic accuracy)."
+                        )
+                    except ValueError as camera_error:
+                        camera_note = f"Camera estimate unavailable: {camera_error}"
                 with open(fdir / FRAME_META_FILENAME, "w", encoding="utf-8") as handle:
                     json.dump({
                         "width": layout["width"],
@@ -2515,6 +2730,11 @@ class SmileUviApp:
                         "height": layout["height"],
                         "date": day.isoformat(),
                         "frame_times": frame_times,
+                        "frame_time_estimated": frame_time_estimated,
+                        "source_agency": "CNSA/NSSDC" if source == SOURCE_CNSA else "ESA",
+                        "attitude_status": attitude_note,
+                        "camera_model": camera_model,
+                        "camera_status": camera_note,
                     }, handle)
                 orbit_meta = fdir / "orbit.json"
                 if orbit_track is None:
@@ -2522,13 +2742,19 @@ class SmileUviApp:
                 else:
                     with orbit_meta.open("w", encoding="utf-8") as handle:
                         json.dump(orbit_track, handle)
+                attitude_meta = fdir / "attitude.json"
+                if attitude_track is None:
+                    attitude_meta.unlink(missing_ok=True)
+                else:
+                    with attitude_meta.open("w", encoding="utf-8") as handle:
+                        json.dump(attitude_track, handle)
 
             self.root.after(
                 0,
                 lambda: self.panel.set_status(
                     f"Download complete. "
                     f"{total_slots} slots, "
-                    f"{samples} frames rendered. {orbit_note}"
+                    f"{samples} frames rendered. {orbit_note} {attitude_note} {camera_note}"
                 ),
             )
         except Exception as e:

@@ -10,7 +10,9 @@ from pathlib import Path
 import numpy as np
 import cv2
 from cdflib import CDF, cdfepoch
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+from smile_camera import camera_pixels_to_earth, fit_fixed_camera
 import astropy.units as u
 from astropy.coordinates import (
     CartesianRepresentation, GCRS, ITRS, GeocentricMeanEcliptic, get_sun,
@@ -22,6 +24,15 @@ from astropy.utils import iers
 EARTH_RADIUS_KM = 6371.0
 ORBIT_DAY_SECONDS = 86400.0
 MAX_ORBIT_RENDER_POINTS = 1441
+OVERLAY_PARAMETERS = (
+    ("utc", "UTC"), ("altitude", "Altitude"),
+    ("x", "X GSE"), ("y", "Y GSE"), ("z", "Z GSE"),
+    ("latitude", "Sub-satellite latitude"), ("longitude", "Sub-satellite longitude"),
+    ("range", "Range"), ("eccentricity", "Image ellipse eccentricity"),
+    ("attitude_x", "ATT X"),
+    ("attitude_y", "ATT Y"), ("attitude_z", "ATT Z"),
+    ("agency", "Agency"), ("orbit_type", "Orbit type"),
+)
 
 
 def _utc_datetime(value: str) -> datetime:
@@ -112,7 +123,7 @@ def parse_oem_orbit(text: str, day: date, source_filename: str = "") -> dict:
             continue
         if not all(math.isfinite(value) for value in position):
             continue
-        if start <= timestamp < stop:
+        if start <= timestamp <= stop:
             seconds = (timestamp - start).total_seconds()
             points.append([seconds, *position])
 
@@ -133,37 +144,23 @@ def parse_oem_orbit(text: str, day: date, source_filename: str = "") -> dict:
     return {
         "date": day.isoformat(),
         "coordinate_frame": coordinate_frame,
+        "product_type": "PRED-ORBIT",
         "source_agency": "ESA",
         "source_filename": source_filename,
         "points": points,
     }
 
 
-def parse_nssdc_orbit_cdf(path: Path, day: date) -> dict:
-    """Parse an NSSDC measured-orbit CDF file into day-relative GSE points."""
-    cdf = CDF(str(path))
-    variables = set(cdf.cdf_info().zVariables)
-    if not {"EPOCH", "POSITION_GSE"}.issubset(variables):
-        raise ValueError(
-            "NSSDC orbit CDF must contain EPOCH and POSITION_GSE."
-        )
-
-    position_attributes = cdf.varattsget("POSITION_GSE")
-    coordinate_frame = (
-        position_attributes.get("COORDINATE_SYSTEM") or ""
-    ).upper()
-    if coordinate_frame != "GSE":
-        raise ValueError(
-            f"Unsupported NSSDC orbit coordinate frame: "
-            f"{coordinate_frame or 'unknown'}"
-        )
-
-    epochs = np.asarray(cdf.varget("EPOCH"))
-    positions = np.asarray(cdf.varget("POSITION_GSE"), dtype=np.float64)
-    if positions.ndim != 2 or positions.shape[1] != 3:
-        raise ValueError("NSSDC POSITION_GSE must contain 3D vectors.")
-    if len(epochs) != len(positions):
-        raise ValueError("NSSDC orbit epoch and position counts differ.")
+def _cdf_day_vectors(
+    cdf, variable, day, max_value, components=3,
+    max_points=MAX_ORBIT_RENDER_POINTS,
+):
+    epochs = np.asarray(cdf.varget("EPOCH")).reshape(-1)
+    vectors = np.asarray(cdf.varget(variable), dtype=np.float64)
+    if vectors.ndim != 2 or vectors.shape[1] != components:
+        raise ValueError(f"{variable} must contain {components}D vectors.")
+    if len(epochs) != len(vectors):
+        raise ValueError(f"{variable} epoch and vector counts differ.")
 
     timestamps = cdfepoch.to_datetime(epochs)
     start = np.datetime64(day.isoformat(), "ns")
@@ -176,28 +173,51 @@ def parse_nssdc_orbit_cdf(path: Path, day: date) -> dict:
     valid = (
         (seconds >= 0)
         & (seconds < ORBIT_DAY_SECONDS)
-        & np.all(np.isfinite(positions), axis=1)
-        & np.all(np.abs(positions) < 10_000_000, axis=1)
+        & np.all(np.isfinite(vectors), axis=1)
+        & np.all(np.abs(vectors) < max_value, axis=1)
     )
     indices = np.flatnonzero(valid)
     if len(indices) < 2:
         raise ValueError(
-            f"NSSDC orbit CDF has fewer than two valid GSE samples "
-            f"for {day.isoformat()}."
+            f"{variable} has fewer than two valid samples for {day.isoformat()}."
         )
-    if len(indices) > MAX_ORBIT_RENDER_POINTS:
+    if np.any(np.diff(seconds[indices]) <= 0):
+        raise ValueError(f"{variable} timestamps must be strictly increasing.")
+    gaps = [
+        [float(seconds[before]), float(seconds[after])]
+        for before, after in zip(indices, indices[1:])
+        if after > before + 1
+    ]
+    if max_points is not None and len(indices) > max_points:
         sample_indices = np.linspace(
             0,
             len(indices) - 1,
-            MAX_ORBIT_RENDER_POINTS,
+            max_points,
             dtype=int,
         )
         indices = indices[sample_indices]
 
     points = [
-        [float(seconds[index]), *positions[index].tolist()]
+        [float(seconds[index]), *vectors[index].tolist()]
         for index in indices
     ]
+    return points, gaps
+
+
+def parse_nssdc_orbit_cdf(path: Path, day: date) -> dict:
+    """Parse an NSSDC measured-orbit CDF file into day-relative GSE points."""
+    cdf = CDF(str(path))
+    variables = set(cdf.cdf_info().zVariables)
+    if not {"EPOCH", "POSITION_GSE"}.issubset(variables):
+        raise ValueError("NSSDC orbit CDF must contain EPOCH and POSITION_GSE.")
+    coordinate_frame = (
+        cdf.varattsget("POSITION_GSE").get("COORDINATE_SYSTEM") or ""
+    ).upper()
+    if coordinate_frame != "GSE":
+        raise ValueError(
+            f"Unsupported NSSDC orbit coordinate frame: {coordinate_frame or 'unknown'}"
+        )
+    points, gaps = _cdf_day_vectors(cdf, "POSITION_GSE", day, 10_000_000)
     return {
         "date": day.isoformat(),
         "coordinate_frame": coordinate_frame,
@@ -207,7 +227,79 @@ def parse_nssdc_orbit_cdf(path: Path, day: date) -> dict:
         "source_agency": "CNSA/NSSDC",
         "source_filename": Path(path).name,
         "points": points,
+        "gaps": gaps,
     }
+
+
+def select_attitude_product(products, day: date):
+    start = datetime.combine(day, time.min, tzinfo=timezone.utc)
+    end = start + timedelta(days=1)
+    candidates = []
+    for product in products:
+        descriptor = product.get("descriptor") or product.get("product_class")
+        if descriptor != "MEAS-ATT":
+            continue
+        try:
+            begin = _utc_datetime(product.get("begin_time") or product["data_time"])
+            stop = (
+                _utc_datetime(product["end_time"])
+                if product.get("end_time") else begin + timedelta(days=1)
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        if begin <= start and stop >= end:
+            candidates.append(product)
+    return max(
+        candidates,
+        key=lambda product: product.get("item_version") or product.get("file_version") or "",
+        default=None,
+    )
+
+
+def parse_attitude_cdf(path: Path, day: date, source_agency="ESA") -> dict:
+    """Read measured ATTITUDE_GSE components, in degrees."""
+    cdf = CDF(str(path))
+    if not {"EPOCH", "ATTITUDE_GSE"}.issubset(cdf.cdf_info().zVariables):
+        raise ValueError("Attitude CDF must contain EPOCH and ATTITUDE_GSE.")
+    attributes = cdf.varattsget("ATTITUDE_GSE")
+    if attributes.get("COORDINATE_SYSTEM") != "GSE":
+        raise ValueError("Measured attitude must use GSE coordinates.")
+    if attributes.get("UNITS") not in {"degrees", "deg"}:
+        raise ValueError("Measured attitude angles must use degrees.")
+    points, gaps = _cdf_day_vectors(cdf, "ATTITUDE_GSE", day, 361, max_points=None)
+    track = {
+        "date": day.isoformat(),
+        "coordinate_frame": "GSE",
+        "units": "degrees",
+        "source_agency": source_agency,
+        "source_filename": Path(path).name,
+        "points": points,
+        "gaps": gaps,
+    }
+    try:
+        if "Quaternion_GSE" not in cdf.cdf_info().zVariables:
+            raise ValueError("MEAS-ATT has no Quaternion_GSE.")
+        quaternion_attributes = cdf.varattsget("Quaternion_GSE")
+        if quaternion_attributes.get("COORDINATE_SYSTEM") != "GSE":
+            raise ValueError("Measured quaternions must use GSE coordinates.")
+        labels_variable = quaternion_attributes.get("LABL_PTR_1")
+        labels = (
+            [str(label).strip().lower() for label in np.asarray(cdf.varget(labels_variable)).ravel()]
+            if labels_variable else []
+        )
+        if labels != ["qx", "qy", "qz", "qw"]:
+            raise ValueError("Quaternion_GSE component order is not verified as qx/qy/qz/qw.")
+        quaternion_points, quaternion_gaps = _cdf_day_vectors(
+            cdf, "Quaternion_GSE", day, 2, components=4, max_points=None
+        )
+        norms = np.linalg.norm(np.asarray(quaternion_points)[:, 1:5], axis=1)
+        if np.any(np.abs(norms - 1) > 0.02):
+            raise ValueError("MEAS-ATT contains non-unit GSE quaternions.")
+        track["quaternions"] = quaternion_points
+        track["quaternion_gaps"] = quaternion_gaps
+    except (KeyError, ValueError) as error:
+        track["quaternion_status"] = str(error)
+    return track
 
 
 def video_frame_time(track: dict, frame_index: int, frame_count: int):
@@ -243,10 +335,9 @@ def position_for_video_frame(track: dict, frame_index: int, frame_count: int):
 
     seconds = _video_frame_seconds(track, frame_index, frame_count)
     times = [point[0] for point in points]
-    if (
-        track.get("product_type") == "MEAS-ORBIT"
-        and (seconds < times[0] or seconds > times[-1])
-    ):
+    if seconds < times[0] or seconds > times[-1]:
+        return None
+    if any(before < seconds < after for before, after in track.get("gaps", [])):
         return None
     right = bisect.bisect_right(times, seconds)
     if right <= 0:
@@ -264,6 +355,59 @@ def position_for_video_frame(track: dict, frame_index: int, frame_count: int):
         before[index] + ratio * (after[index] - before[index])
         for index in range(1, 4)
     )
+
+
+def attitude_for_video_frame(track, frame_index, frame_count):
+    attitude = track.get("attitude") or {}
+    points = attitude.get("points") or []
+    if len(points) < 2:
+        return None
+    seconds = _video_frame_seconds(track, frame_index, frame_count)
+    if seconds < points[0][0] or seconds > points[-1][0]:
+        return None
+    if any(before < seconds < after for before, after in attitude.get("gaps", [])):
+        return None
+    right = bisect.bisect_right(points, [seconds, math.inf])
+    if right == len(points):
+        return tuple(points[-1][1:4])
+    before, after = points[max(0, right - 1)], points[right]
+    ratio = (seconds - before[0]) / (after[0] - before[0])
+    return tuple(
+        (before[index] + ratio * ((after[index] - before[index] + 180) % 360 - 180) + 180)
+        % 360 - 180
+        for index in range(1, 4)
+    )
+
+
+def quaternion_for_video_frame(track, frame_index, frame_count):
+    attitude = track.get("attitude") or {}
+    points = attitude.get("quaternions") or []
+    if len(points) < 2:
+        return None
+    seconds = _video_frame_seconds(track, frame_index, frame_count)
+    if seconds < points[0][0] or seconds > points[-1][0]:
+        return None
+    if any(before < seconds < after for before, after in attitude.get("quaternion_gaps", [])):
+        return None
+    right = bisect.bisect_right(points, [seconds, math.inf])
+    if right == len(points):
+        quaternion = np.asarray(points[-1][1:5])
+        return quaternion / np.linalg.norm(quaternion)
+    before, after = points[max(0, right - 1)], points[right]
+    ratio = (seconds - before[0]) / (after[0] - before[0])
+    first, second = np.asarray(before[1:5]), np.asarray(after[1:5])
+    first, second = first / np.linalg.norm(first), second / np.linalg.norm(second)
+    dot = float(np.dot(first, second))
+    if dot < 0:
+        second, dot = -second, -dot
+    angle = math.acos(np.clip(dot, -1, 1))
+    quaternion = (
+        (1 - ratio) * first + ratio * second
+        if angle < 1e-6
+        else (math.sin((1 - ratio) * angle) * first + math.sin(ratio * angle) * second)
+        / math.sin(angle)
+    )
+    return quaternion / np.linalg.norm(quaternion)
 
 
 @lru_cache(maxsize=512)
@@ -372,47 +516,71 @@ def _earth_texture(width=720, height=360):
     return Image.alpha_composite(texture.convert("RGBA"), grid).convert("RGB")
 
 
-def _aurora_emission(uvi_frame, width, height):
-    """Isolate the quick-look oval and unwrap its signal around the north pole."""
-    emission = np.zeros((height, width), dtype=np.float32)
-    if uvi_frame is None:
-        return emission
-
+def normalize_uvi_frame(uvi_frame):
     source = Image.fromarray(np.asarray(uvi_frame).astype(np.uint8)).convert("RGB")
-    source = source.resize((512, 512), Image.Resampling.BILINEAR)
-    gray = cv2.cvtColor(np.asarray(source), cv2.COLOR_RGB2GRAY)
+    return np.asarray(ImageOps.pad(
+        source, (512, 512), method=Image.Resampling.BILINEAR, color=(0, 0, 0)
+    ))
+
+
+def _aurora_features(uvi_frame):
+    """Extract contrast and a validated ellipse in normalized quick-look pixels."""
+    if uvi_frame is None:
+        return None, None
+
+    gray = cv2.cvtColor(normalize_uvi_frame(uvi_frame), cv2.COLOR_RGB2GRAY)
     gray = cv2.medianBlur(gray, 5).astype(np.float32)
     # Remove the smooth planet/space background and suppress isolated stars.
     contrast = (
         cv2.GaussianBlur(gray, (0, 0), 1.5)
         - cv2.GaussianBlur(gray, (0, 0), 12)
     )
-    mask = (contrast > 5).astype(np.uint8) * 255
-    mask[440:] = 0
-    mask = cv2.morphologyEx(
-        mask, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8)
-    )
-    contours, _ = cv2.findContours(
-        mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE
-    )
     candidates = []
-    for contour in contours:
-        if len(contour) < 30:
-            continue
-        ellipse = cv2.fitEllipse(contour)
-        (center_x, center_y), (axis_x, axis_y), _ = ellipse
-        if (
-            30 < min(axis_x, axis_y)
-            and max(axis_x, axis_y) < 180
-            and min(axis_x, axis_y) / max(axis_x, axis_y) > 0.4
-            and 80 < center_x < 430
-            and 60 < center_y < 370
-        ):
-            candidates.append((len(contour), ellipse))
+    for threshold in (5, 3):
+        mask = (contrast > threshold).astype(np.uint8) * 255
+        mask[440:] = 0
+        mask = cv2.morphologyEx(
+            mask, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8)
+        )
+        contours, _ = cv2.findContours(
+            mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE
+        )
+        for contour in contours:
+            if len(contour) < 100:
+                continue
+            ellipse = cv2.fitEllipse(contour)
+            (center_x, center_y), (axis_x, axis_y), angle = ellipse
+            if not (
+                12 < min(axis_x, axis_y)
+                and 60 < max(axis_x, axis_y) < 260
+                and min(axis_x, axis_y) / max(axis_x, axis_y) > 0.12
+                and 80 < center_x < 430
+                and 35 < center_y < 370
+            ):
+                continue
+            points = contour[:, 0, :] - [center_x, center_y]
+            rotation = math.radians(angle)
+            oval_x = points[:, 0] * math.cos(rotation) + points[:, 1] * math.sin(rotation)
+            oval_y = -points[:, 0] * math.sin(rotation) + points[:, 1] * math.cos(rotation)
+            radius = np.sqrt((oval_x / (axis_x / 2)) ** 2 + (oval_y / (axis_y / 2)) ** 2)
+            residual = np.abs(radius - 1)
+            median_residual = float(np.median(residual))
+            if median_residual >= 0.18 or np.quantile(residual, 0.8) >= 0.3:
+                continue
+            score = len(contour) * (1 - 4 * median_residual)
+            candidates.append((score, ellipse))
     if not candidates:
-        return emission
+        return contrast, None
 
     _, ellipse = max(candidates, key=lambda candidate: candidate[0])
+    return contrast, ellipse
+
+
+def _aurora_emission(uvi_frame, width, height, features=None):
+    """Isolate the quick-look oval and unwrap its signal around the north pole."""
+    contrast, ellipse = features if features is not None else _aurora_features(uvi_frame)
+    if ellipse is None:
+        return np.zeros((height, width), dtype=np.float32)
     (center_x, center_y), (axis_x, axis_y), angle = ellipse
     latitude = np.linspace(90, -90, height, dtype=np.float32)[:, None]
     longitude = np.linspace(-math.pi, math.pi, width, dtype=np.float32)[None, :]
@@ -438,9 +606,67 @@ def _aurora_emission(uvi_frame, width, height):
     return np.clip((signal - 3) / 16, 0, 0.9) * polar_band
 
 
-def _texture_with_aurora(uvi_frame, width, height):
+def fit_camera_for_video(track, frames):
+    observations = []
+    frame_count = len(track["frame_times"])
+    for index, frame in frames:
+        position = position_for_video_frame(track, index, frame_count)
+        quaternion = quaternion_for_video_frame(track, index, frame_count)
+        _, ellipse = _aurora_features(frame)
+        if position is None or quaternion is None or ellipse is None:
+            continue
+        timestamp = video_frame_time(track, index, frame_count)
+        observations.append({
+            "frame_index": index, "utc": timestamp.isoformat(),
+            "position": position, "quaternion": quaternion,
+            "fixed_from_gse": earth_fixed_from_gse(timestamp),
+            "ellipse": ellipse,
+        })
+    model = fit_fixed_camera(observations)
+    model["fit_observations"] = [{
+        "frame_index": item["frame_index"], "utc": item["utc"],
+        "ellipse": item["ellipse"],
+    } for item in observations]
+    return model
+
+
+def _estimated_aurora_emission(
+    uvi_frame, track, frame_index, frame_count, width, height, features=None
+):
+    model = track.get("camera_model")
+    position = position_for_video_frame(track, frame_index, frame_count)
+    quaternion = quaternion_for_video_frame(track, frame_index, frame_count)
+    if not model or position is None or quaternion is None:
+        return None
+    contrast, ellipse = features if features is not None else _aurora_features(uvi_frame)
+    emission = np.zeros((height, width), dtype=np.float32)
+    if ellipse is None:
+        return emission
+    (cx, cy), (axis_x, axis_y), angle = ellipse
+    y, x = np.indices(contrast.shape)
+    rotation = math.radians(angle)
+    dx, dy = x - cx, y - cy
+    oval_x = dx * math.cos(rotation) + dy * math.sin(rotation)
+    oval_y = -dx * math.sin(rotation) + dy * math.cos(rotation)
+    radial = np.sqrt((oval_x / (axis_x / 2)) ** 2 + (oval_y / (axis_y / 2)) ** 2)
+    selected = (radial > 0.6) & (radial < 1.4) & (contrast > 3) & (y < 440)
+    pixels = np.column_stack((x[selected], y[selected]))
+    timestamp = video_frame_time(track, frame_index, frame_count)
+    latitude, longitude, valid = camera_pixels_to_earth(
+        model, position, quaternion, earth_fixed_from_gse(timestamp), pixels
+    )
+    valid &= latitude >= 50
+    row = np.rint((90 - latitude[valid]) / 180 * (height - 1)).astype(int)
+    column = np.rint((longitude[valid] + 180) / 360 * (width - 1)).astype(int)
+    intensity = np.clip((contrast[selected][valid] - 3) / 16, 0, 0.9)
+    np.maximum.at(emission, (row, column), intensity)
+    return np.maximum(emission, cv2.GaussianBlur(emission, (0, 0), 0.75))
+
+
+def _texture_with_aurora(uvi_frame, width, height, emission=None):
     texture = np.asarray(_earth_texture(width, height)).astype(np.float32)
-    emission = _aurora_emission(uvi_frame, width, height)
+    if emission is None:
+        emission = _aurora_emission(uvi_frame, width, height)
     glow_color = np.array([65, 220, 245], dtype=np.float32)
     return np.clip(
         texture + emission[:, :, None] * glow_color, 0, 255
@@ -466,10 +692,11 @@ def _camera_basis(current=None, follow_satellite=False, north=None):
     return right, up, front
 
 
-def _scene_geometry(width, height):
-    center = (width // 2, height // 2 - 2)
+def _scene_geometry(width, height, footer_height=36):
+    top, bottom = 44, height - footer_height - 16
+    center = (width // 2, (top + bottom) // 2)
     # The compressed orbit extends at most 1.58 Earth radii.
-    radius = max(1, int(min(width - 40, height - 96) / 3.16))
+    radius = max(1, int(min(width - 40, bottom - top - 16) / 3.16))
     return center, radius
 
 
@@ -546,6 +773,84 @@ def _draw_orbit_segments(
         )
 
 
+def satellite_overlay_lines(
+    track, frame_index, frame_count, visible_parameters=None, ellipse=None
+):
+    visible = (
+        {key for key, _ in OVERLAY_PARAMETERS}
+        if visible_parameters is None else set(visible_parameters)
+    )
+    timestamp = video_frame_time(track, frame_index, frame_count)
+    current = position_for_video_frame(track, frame_index, frame_count)
+    attitude = attitude_for_video_frame(track, frame_index, frame_count)
+    values = {}
+    if timestamp is not None:
+        estimated = not track.get("frame_times")
+        flags = track.get("frame_time_estimated")
+        if flags is not None:
+            if len(flags) != frame_count:
+                raise ValueError("Video timestamp-status count does not match its frames.")
+            index = min(max(0, frame_index), frame_count - 1)
+            estimated = bool(flags[index])
+        prefix = "~" if estimated else ""
+        values["utc"] = prefix + timestamp.strftime("%H:%M:%S UTC")
+    else:
+        values["utc"] = "UTC unavailable"
+    if current is not None:
+        distance = math.sqrt(sum(value * value for value in current))
+        values["altitude"] = f"Alt ~{max(0, distance - EARTH_RADIUS_KM):,.0f} km"
+        values["range"] = f"Range {distance:,.0f} km"
+        for key, value in zip(("x", "y", "z"), current):
+            values[key] = f"{key.upper()} {value:+,.0f} km"
+        if timestamp is not None:
+            fixed = earth_fixed_from_gse(timestamp) @ np.asarray(current)
+            latitude = math.degrees(math.atan2(fixed[2], math.hypot(fixed[0], fixed[1])))
+            longitude = math.degrees(math.atan2(fixed[1], fixed[0]))
+            values["latitude"] = f"Subsat lat (geoc.) {latitude:+.2f} deg"
+            values["longitude"] = f"Subsat lon {longitude:+.2f} deg"
+    for key, label in OVERLAY_PARAMETERS:
+        values.setdefault(key, f"{label}: no data")
+    for key, value in zip(("attitude_x", "attitude_y", "attitude_z"), attitude or ()):
+        values[key] = f"ATT {key[-1].upper()} {value:+.2f} deg"
+    values["agency"] = f"Source: {track.get('source_agency', 'unavailable')}"
+    product_type = track.get("product_type", "")
+    orbit_type = (
+        "measured" if product_type == "MEAS-ORBIT"
+        else "predictive" if product_type.startswith("PRED-ORBIT")
+        else "unavailable"
+    )
+    values["orbit_type"] = f"Orbit: {orbit_type}"
+    if ellipse is None:
+        values["eccentricity"] = "Eccentricity: no ellipse"
+    else:
+        axes = ellipse[1]
+        eccentricity = math.sqrt(max(0, 1 - (min(axes) / max(axes)) ** 2))
+        values["eccentricity"] = f"Eccentricity (image) {eccentricity:.3f}"
+    left_keys = ("utc", "altitude", "x", "y", "z", "agency", "orbit_type")
+    right_keys = tuple(key for key, _ in OVERLAY_PARAMETERS if key not in left_keys)
+    return (
+        [values[key] for key in left_keys if key in visible],
+        [values[key] for key in right_keys if key in visible],
+    )
+
+
+def _overlay_layout(width, height, left, right):
+    for font_size in range(10, 4, -1):
+        font = ImageFont.load_default(size=font_size)
+        left_width = max(
+            font.getlength("X -9,999,999 km"), font.getlength("Source: CNSA/NSSDC")
+        ) if left else 0
+        right_width = max(
+            font.getlength("Subsat lat (geoc.) -90.00 deg"),
+            font.getlength("Eccentricity (image) 0.999"),
+        ) if right else 0
+        line_height = font_size + 4
+        footer_height = max(len(left), len(right)) * line_height + 16
+        if left_width + right_width + 36 <= width and footer_height <= height - 64:
+            return font, line_height, footer_height
+    return font, line_height, footer_height
+
+
 def render_orbit_scene(
     uvi_frame,
     track,
@@ -553,6 +858,8 @@ def render_orbit_scene(
     frame_count: int,
     size: tuple[int, int],
     follow_satellite: bool = False,
+    visible_parameters=None,
+    experimental_projection: bool = False,
 ) -> Image.Image:
     """Render a textured, illustrative Earth and the current orbit position."""
     width, height = max(160, size[0]), max(160, size[1])
@@ -583,9 +890,25 @@ def render_orbit_scene(
         earth_fixed_from_gse(timestamp) if timestamp is not None else np.eye(3)
     )
     camera = _camera_basis(current, follow_satellite, earth_matrix[2])
-    center, radius = _scene_geometry(width, height)
+    features = _aurora_features(uvi_frame)
+    left_overlay, right_overlay = satellite_overlay_lines(
+        track or {}, frame_index, frame_count, visible_parameters, features[1]
+    )
+    overlay_font, line_height, footer_height = _overlay_layout(
+        width, height, left_overlay, right_overlay
+    )
+    center, radius = _scene_geometry(width, height, footer_height)
     globe_size = radius * 2 + 1
-    texture = _texture_with_aurora(uvi_frame, 720, 360)
+    estimated_emission = (
+        _estimated_aurora_emission(
+            uvi_frame, track or {}, frame_index, frame_count, 720, 360, features
+        ) if experimental_projection else None
+    )
+    aurora_emission = (
+        _aurora_emission(uvi_frame, 720, 360, features)
+        if estimated_emission is None else estimated_emission
+    )
+    texture = _texture_with_aurora(uvi_frame, 720, 360, aurora_emission)
     axis = np.linspace(-1.0, 1.0, globe_size, dtype=np.float32)
     horizontal, vertical = np.meshgrid(axis, -axis)
     radius_squared = horizontal * horizontal + vertical * vertical
@@ -703,7 +1026,6 @@ def render_orbit_scene(
     )
 
     if current is not None:
-        distance = math.sqrt(sum(value * value for value in current))
         max_distance = max(
             (
                 math.sqrt(sum(point[index] ** 2 for index in (1, 2, 3)))
@@ -730,52 +1052,32 @@ def render_orbit_scene(
                 outline=(46, 214, 255, 255),
                 width=2,
             )
-        altitude = max(0.0, distance - EARTH_RADIUS_KM)
-        time_label = (
-            timestamp.strftime("%H:%M:%S UTC")
-            if timestamp is not None else "UTC unavailable"
-        )
+    for row, text in enumerate(left_overlay):
         draw.text(
-            (12, height - 31),
-            f"{time_label}  |  altitude ~{altitude:,.0f} km",
-            fill=(190, 224, 242, 255),
+            (12, height - footer_height + row * line_height),
+            text, font=overlay_font, fill=(190, 224, 242, 255),
         )
-    else:
-        if track and track.get("product_type") == "MEAS-ORBIT":
-            coverage_start = track.get("coverage_start", 0)
-            coverage_end = track.get(
-                "coverage_end", ORBIT_DAY_SECONDS
-            )
-            start_label = _clock_label(coverage_start)
-            end_label = _clock_label(coverage_end)
-            message = (
-                f"NSSDC orbit coverage {start_label}-{end_label} UTC"
-            )
-        else:
-            message = (
-                "Select a video to view its orbit"
-                if uvi_frame is None
-                else "Orbit file unavailable for this video"
-            )
+    for row, text in enumerate(right_overlay):
         draw.text(
-            (12, height - 31),
-            message,
-            fill=(242, 190, 141, 255),
+            (width - 12 - overlay_font.getlength(text),
+             height - footer_height + row * line_height),
+            text, font=overlay_font, fill=(190, 224, 242, 255),
         )
-
-    source_agency = (track or {}).get("source_agency", "ESA")
     coordinate_frame = (track or {}).get("coordinate_frame", "GSE")
     draw.text(
         (12, 11),
-        f"SMILE ORBIT   /   {coordinate_frame}   /   {source_agency}",
+        f"SMILE ORBIT   /   {coordinate_frame}",
         fill=(121, 218, 247, 255),
     )
     if uvi_frame is not None:
-        aurora_label = (
-            "Aurora: illustrative, not geolocated"
-            if np.any(aurora_brightness > 0)
-            else "No auroral oval resolved"
-        )
+        if not np.any(aurora_brightness > 0):
+            aurora_label = "No auroral emission projected"
+        elif estimated_emission is not None:
+            aurora_label = "Aurora: EXPERIMENTAL / UNVALIDATED"
+        elif experimental_projection:
+            aurora_label = "Aurora: polar fallback / NOT GEOLOCATED"
+        else:
+            aurora_label = "Aurora: illustrative, not geolocated"
         draw.text(
             (12, 28), aurora_label, fill=(242, 190, 141, 255)
         )

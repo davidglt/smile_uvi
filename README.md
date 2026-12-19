@@ -7,7 +7,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 1.11.2
+**Version:** 1.11.3
 
 ## Features
 
@@ -35,9 +35,11 @@ inspection.
   file; with CNSA / NSSDC selected, it downloads that day's measured GSE CDF
   orbit file when available. The satellite advances with the video and leaves
   a bright trail along the orbit already travelled; the remaining orbit stays
-  dimmed for context. The changing UVI image is projected onto the globe and
-  the continents rotate through the day in sync. The display is illustrative
-  and not to scale. The MAG plot remains below the video on the left.
+  dimmed for context. The continents are oriented in the orbit's GSE frame
+  using UTC and Astropy's Earth-fixed transformation, not an arbitrary daily
+  spin. The extracted UVI oval is shown as an **illustrative polar band**, not
+  a geolocated measurement. The display is not to scale. The MAG plot remains
+  below the video on the left.
   The default observer looks towards the northern auroral region and frames
   the whole compressed orbit, keeping the Earth as large as the panel allows.
   **Follow satellite** rotates the observer around the polar region with the
@@ -63,6 +65,7 @@ inspection.
 | Pillow | ≥ 9.0 |
 | opencv-python | ≥ 4.5 |
 | cdflib | ≥ 1.2 |
+| astropy | ≥ 5.3 |
 
 ## Installation
 
@@ -120,6 +123,10 @@ python smile_uvi.py
 
 Videos created before orbit support have no orbit metadata. Run **Download**
 and **Create Video** again for that day to add its orbit track.
+Regenerate older videos to record each selected UVI product's observation UTC.
+Without those timestamps, the player estimates the time from sampling-slot
+centres. Astropy uses its bundled IERS tables without automatic downloads;
+Earth-orientation precision depends on their coverage.
 
 NSSDC measured-orbit files can contain only part of a UTC day. In that case,
 the globe labels the available coverage and stops showing a current satellite
@@ -142,6 +149,24 @@ Continent outlines use [Natural Earth 1:110m land data](https://github.com/marty
 The visualization compresses orbital distances for legibility and does not
 geographically register the UVI quick-look image; it is intended as a
 visual context panel, not a scientific visualization.
+
+Only local-contrast emission from the detected oval is mapped to the polar
+band: the quick-look's deep-space background, planet limb and captions are not
+copied onto the Earth. Its approximate latitude (~70 degrees north), longitude
+registration and cyan display colour must not be interpreted as measurements.
+When no oval can be resolved, the view reports that instead of drawing one.
+
+Accurate aurora geolocation additionally requires UVI's pixel-to-ray
+calibration (including distortion and quick-look resizing/cropping), the
+camera-to-spacecraft alignment, a verified attitude rotation convention and
+an emission-height model. A public ESA `MEAS-ATT` file was verified to contain
+`Quaternion_GSE` with `qx, qy, qz, qw` labels, but that alone is insufficient.
+The [ESA archive guide](https://www.cosmos.esa.int/web/smile/archive-tutorial-and-programmatic-access)
+documents the one-year proprietary period for science data and cautions against
+scientific use of quick-look plots. No usable UVI calibration coefficients or
+camera alignment were found during this investigation; geographic registration
+of the aurora remains unimplemented. A persistent note below the globe lists
+these requirements and identifies the current aurora as approximate.
 
 ## MAG (magnetometer) band
 

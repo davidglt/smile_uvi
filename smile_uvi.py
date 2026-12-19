@@ -40,7 +40,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "1.11.2"
+__version__ = "1.11.3"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -1525,6 +1525,10 @@ class VideoPlayerWidget(ttk.Frame):
                 meta = json.load(handle)
             self._split = int(meta["split"])
             self._orbit_track = meta.get("orbit")
+            if meta.get("date"):
+                self._orbit_track = dict(self._orbit_track or {"points": []})
+                self._orbit_track["date"] = meta["date"]
+                self._orbit_track["frame_times"] = meta.get("frame_times")
         except (OSError, ValueError, KeyError, TypeError):
             self._split = 0
             self._orbit_track = None
@@ -1752,6 +1756,18 @@ class OrbitGlobeWidget(ttk.Frame):
             variable=self._follow_satellite,
             command=self._redraw,
         ).pack(side=tk.RIGHT)
+        self.geolocation_note = ttk.Label(
+            self,
+            text=(
+                "Aurora is approximate, not geolocated. Real registration "
+                "requires UVI pixel-to-ray/distortion calibration, PNG "
+                "geometry, camera-to-spacecraft alignment, verified attitude "
+                "conventions, and an auroral emission-height model."
+            ),
+            wraplength=320,
+            justify=tk.LEFT,
+        )
+        self.geolocation_note.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
         self.canvas = tk.Canvas(
             self,
             bg="#040816",
@@ -1774,7 +1790,8 @@ class OrbitGlobeWidget(ttk.Frame):
         self._frame_count = frame_count
         self._redraw()
 
-    def _on_configure(self, _event):
+    def _on_configure(self, event):
+        self.geolocation_note.configure(wraplength=max(120, event.width - 12))
         self._redraw()
 
     def _redraw(self):
@@ -2438,6 +2455,7 @@ class SmileUviApp:
                     ),
                 )
 
+                frame_times = []
                 for slot in range(samples):
                     slot_start = start + timedelta(
                         seconds=(
@@ -2450,6 +2468,11 @@ class SmileUviApp:
                         ),
                     )
                     product = selected.get(slot)
+                    frame_time = (
+                        parse_timestamp(product["begin_time"])
+                        if product else slot_start + (slot_end - slot_start) / 2
+                    )
+                    frame_times.append(frame_time.isoformat())
                     source_img = None
                     if product:
                         src_path = (
@@ -2490,6 +2513,8 @@ class SmileUviApp:
                         "split": layout["uvi_height"] + FRAME_GAP,
                         "mag_height": layout["mag_height"],
                         "height": layout["height"],
+                        "date": day.isoformat(),
+                        "frame_times": frame_times,
                     }, handle)
                 orbit_meta = fdir / "orbit.json"
                 if orbit_track is None:

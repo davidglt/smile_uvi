@@ -3,25 +3,30 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 from cdflib import cdfepoch, cdfwrite
 
-from smile_uvi import SmileUviData
+from smile_uvi import SmileUviData, VideoPlayerWidget
 from smile_orbit import (
     _camera_basis,
+    _aurora_emission,
+    _earth_texture,
     _orbit_screen_points,
     _scene_geometry,
     _split_orbit_segments,
-    earth_rotation_angle,
+    _texture_with_aurora,
+    earth_fixed_from_gse,
     parse_nssdc_orbit_cdf,
     parse_oem_orbit,
     position_for_video_frame,
     render_orbit_scene,
     select_nssdc_orbit_product,
     select_orbit_product,
+    video_frame_time,
 )
 
 
@@ -192,6 +197,67 @@ class TestNssdcOrbitParsing(unittest.TestCase):
 
 
 class TestOrbitRendering(unittest.TestCase):
+    @staticmethod
+    def _uvi_oval():
+        y, x = np.indices((128, 128))
+        frame = np.full((128, 128, 3), (20, 60, 100), dtype=np.uint8)
+        radius = np.sqrt(((x - 74) / 16) ** 2 + ((y - 55) / 19) ** 2)
+        frame[(radius > 0.87) & (radius < 1.08)] = (155, 200, 235)
+        return frame
+
+    def test_deep_space_and_legends_do_not_change_earth_texture(self):
+        background = np.full((128, 128, 3), (20, 60, 100), dtype=np.uint8)
+        background[115:] = (255, 180, 0)
+        background[10, 10] = (255, 255, 255)
+        background[20, 30] = (255, 255, 255)
+        np.testing.assert_array_equal(
+            _texture_with_aurora(background, 720, 360),
+            np.asarray(_earth_texture(720, 360)),
+        )
+
+    def test_oval_maps_only_to_a_circumpolar_band(self):
+        emission = _aurora_emission(self._uvi_oval(), 720, 360)
+        latitude = np.linspace(90, -90, 360)
+        self.assertGreater(np.count_nonzero(emission > 0.1), 500)
+        self.assertEqual(
+            np.count_nonzero(emission[(latitude >= 82) | (latitude <= 58)]), 0
+        )
+        np.testing.assert_allclose(emission[:, 0], emission[:, -1], atol=1e-5)
+
+    def test_earth_longitudes_follow_utc_in_the_gse_frame(self):
+        noon = earth_fixed_from_gse(
+            datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
+        )
+        midnight = earth_fixed_from_gse(
+            datetime(2026, 12, 21, 0, tzinfo=timezone.utc)
+        )
+        noon_longitude = np.degrees(np.arctan2(noon[1, 0], noon[0, 0]))
+        midnight_longitude = np.degrees(
+            np.arctan2(midnight[1, 0], midnight[0, 0])
+        )
+        declination = np.degrees(np.arcsin(noon[2, 0]))
+        self.assertLess(abs(noon_longitude), 3)
+        self.assertGreater(abs(midnight_longitude), 177)
+        self.assertAlmostEqual(declination, -23.44, delta=0.2)
+        camera = _camera_basis(north=noon[2])
+        self.assertGreater(np.dot(camera[2], noon[2]), 0.9)
+
+    def test_satellite_uses_actual_nonuniform_frame_timestamps(self):
+        track = {
+            "date": "2026-12-05",
+            "points": [[0, 10000, 0, 0], [86400, 96400, 0, 0]],
+            "frame_times": [
+                "2026-12-05T00:00:10+00:00",
+                "2026-12-05T00:09:00+00:00",
+                "2026-12-05T23:54:30+00:00",
+            ],
+        }
+        self.assertEqual(position_for_video_frame(track, 1, 3), (10540, 0, 0))
+        self.assertEqual(
+            video_frame_time(track, 1, 3),
+            datetime(2026, 12, 5, 0, 9, tzinfo=timezone.utc),
+        )
+
     def test_camera_frames_whole_orbit_in_wide_and_narrow_panels(self):
         points = [
             [index * 3600, *position]
@@ -232,7 +298,7 @@ class TestOrbitRendering(unittest.TestCase):
         self.assertFalse(np.array_equal(normal, follow))
 
     def test_aurora_remains_prominent_in_polar_view(self):
-        uvi = np.full((96, 96, 3), (170, 240, 255), dtype=np.uint8)
+        uvi = self._uvi_oval()
         base = np.asarray(render_orbit_scene(None, None, 0, 25, (420, 420)))
         aurora = np.asarray(render_orbit_scene(uvi, None, 0, 25, (420, 420)))
         brighter = aurora.astype(float) - base.astype(float)
@@ -254,17 +320,6 @@ class TestOrbitRendering(unittest.TestCase):
             [((15.0, 15.0, 1.0, 15.0), points[2])],
         )
 
-    def test_earth_rotates_once_over_the_video_day(self):
-        self.assertAlmostEqual(
-            earth_rotation_angle(0, 25), -np.pi / 2
-        )
-        self.assertAlmostEqual(
-            earth_rotation_angle(12, 25), np.pi / 2
-        )
-        self.assertAlmostEqual(
-            earth_rotation_angle(24, 25), 3 * np.pi / 2
-        )
-
     def test_renders_video_texture_and_orbit_to_requested_size(self):
         track = parse_oem_orbit(
             OEM_TEXT, date(2026, 12, 5), "daily.oem"
@@ -281,10 +336,10 @@ class TestOrbitRendering(unittest.TestCase):
 
     def test_continents_rotate_between_video_positions(self):
         morning = np.asarray(
-            render_orbit_scene(None, None, 0, 25, (220, 220))
+            render_orbit_scene(None, {"date": "2026-12-05"}, 0, 25, (220, 220))
         )
         midday = np.asarray(
-            render_orbit_scene(None, None, 12, 25, (220, 220))
+            render_orbit_scene(None, {"date": "2026-12-05"}, 12, 25, (220, 220))
         )
 
         self.assertFalse(np.array_equal(morning, midday))
@@ -312,8 +367,14 @@ class TestVideoOrbitSidecar(unittest.TestCase):
             Image.new("RGB", (4, 4), "navy").save(
                 frames_dir / "frame_000000.png"
             )
+            frame_times = ["2026-12-05T00:00:10+00:00"]
             (frames_dir / "frame_meta.json").write_text(
-                json.dumps({"split": 2}), encoding="utf-8"
+                json.dumps({
+                    "split": 2,
+                    "date": "2026-12-05",
+                    "frame_times": frame_times,
+                }),
+                encoding="utf-8",
             )
             orbit = {
                 "date": "2026-12-05",
@@ -336,6 +397,13 @@ class TestVideoOrbitSidecar(unittest.TestCase):
                 )
             )
             self.assertEqual(sidecar["orbit"], orbit)
+            self.assertEqual(sidecar["frame_times"], frame_times)
+            player = SimpleNamespace()
+            VideoPlayerWidget._load_frame_split(player, video_path)
+            self.assertEqual(
+                video_frame_time(player._orbit_track, 0, 1),
+                datetime(2026, 12, 5, 0, 0, 10, tzinfo=timezone.utc),
+            )
 
 
 if __name__ == "__main__":

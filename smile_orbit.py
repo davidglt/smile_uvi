@@ -8,8 +8,15 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+import cv2
 from cdflib import CDF, cdfepoch
 from PIL import Image, ImageDraw, ImageFilter
+import astropy.units as u
+from astropy.coordinates import (
+    CartesianRepresentation, GCRS, ITRS, GeocentricMeanEcliptic, get_sun,
+)
+from astropy.time import Time
+from astropy.utils import iers
 
 
 EARTH_RADIUS_KM = 6371.0
@@ -203,14 +210,38 @@ def parse_nssdc_orbit_cdf(path: Path, day: date) -> dict:
     }
 
 
+def video_frame_time(track: dict, frame_index: int, frame_count: int):
+    frame_times = track.get("frame_times")
+    if frame_times:
+        if len(frame_times) != frame_count:
+            raise ValueError("Video timestamp count does not match its frames.")
+        index = min(max(0, frame_index), frame_count - 1)
+        return _utc_datetime(frame_times[index])
+    if not track.get("date"):
+        return None
+    start = _utc_datetime(track["date"])
+    index = min(max(0, frame_index), max(0, frame_count - 1))
+    return start + timedelta(
+        seconds=(index + 0.5) * ORBIT_DAY_SECONDS / max(frame_count, 1)
+    )
+
+
+def _video_frame_seconds(track, frame_index, frame_count):
+    timestamp = video_frame_time(track, frame_index, frame_count)
+    if timestamp is not None:
+        start = _utc_datetime(track["date"])
+        return (timestamp - start).total_seconds()
+    fraction = min(1.0, max(0.0, frame_index / max(frame_count - 1, 1)))
+    return fraction * ORBIT_DAY_SECONDS
+
+
 def position_for_video_frame(track: dict, frame_index: int, frame_count: int):
     """Interpolate the GSE position corresponding to a video frame."""
     points = track.get("points") or []
     if len(points) < 2:
         return None
 
-    fraction = min(1.0, max(0.0, frame_index / max(frame_count - 1, 1)))
-    seconds = fraction * ORBIT_DAY_SECONDS
+    seconds = _video_frame_seconds(track, frame_index, frame_count)
     times = [point[0] for point in points]
     if (
         track.get("product_type") == "MEAS-ORBIT"
@@ -235,10 +266,26 @@ def position_for_video_frame(track: dict, frame_index: int, frame_count: int):
     )
 
 
-def earth_rotation_angle(frame_index: int, frame_count: int) -> float:
-    """Return one full Earth turn across the video's represented UTC day."""
-    fraction = min(1.0, max(0.0, frame_index / max(frame_count - 1, 1)))
-    return math.tau * fraction - math.pi / 2
+@lru_cache(maxsize=512)
+def earth_fixed_from_gse(timestamp: datetime) -> np.ndarray:
+    """Transform GSE directions to Earth-fixed ITRS at the observation UTC."""
+    with iers.conf.set_temp("auto_download", False):
+        instant = Time(timestamp, scale="utc")
+        sun = get_sun(instant).cartesian.xyz.to_value(u.km)
+        sun_direction = sun / np.linalg.norm(sun)
+        ecliptic_north = GeocentricMeanEcliptic(
+            CartesianRepresentation([0, 0, 1] * u.km),
+            equinox=instant,
+            obstime=instant,
+        ).transform_to(GCRS(obstime=instant)).cartesian.xyz.to_value(u.km)
+        gse_y = np.cross(ecliptic_north, sun_direction)
+        gse_y /= np.linalg.norm(gse_y)
+        gse_z = np.cross(sun_direction, gse_y)
+        gse_in_gcrs = np.column_stack((sun_direction, gse_y, gse_z))
+        return GCRS(
+            CartesianRepresentation(gse_in_gcrs * u.km),
+            obstime=instant,
+        ).transform_to(ITRS(obstime=instant)).cartesian.xyz.to_value(u.km)
 
 
 def _draw_land_ring(draw, ring, width, height):
@@ -325,69 +372,96 @@ def _earth_texture(width=720, height=360):
     return Image.alpha_composite(texture.convert("RGBA"), grid).convert("RGB")
 
 
-def _texture_with_aurora(uvi_frame, width, height):
-    texture = np.asarray(_earth_texture(width, height)).copy()
+def _aurora_emission(uvi_frame, width, height):
+    """Isolate the quick-look oval and unwrap its signal around the north pole."""
+    emission = np.zeros((height, width), dtype=np.float32)
     if uvi_frame is None:
-        return texture
+        return emission
 
     source = Image.fromarray(np.asarray(uvi_frame).astype(np.uint8)).convert("RGB")
-    crop_height = max(1, int(source.height * 0.82))
-    source = source.crop((0, 0, source.width, crop_height))
-    patch_width = max(1, width // 3)
-    patch_height = max(1, height // 4)
-    patch = source.resize(
-        (patch_width, patch_height), Image.Resampling.BILINEAR
+    source = source.resize((512, 512), Image.Resampling.BILINEAR)
+    gray = cv2.cvtColor(np.asarray(source), cv2.COLOR_RGB2GRAY)
+    gray = cv2.medianBlur(gray, 5).astype(np.float32)
+    # Remove the smooth planet/space background and suppress isolated stars.
+    contrast = (
+        cv2.GaussianBlur(gray, (0, 0), 1.5)
+        - cv2.GaussianBlur(gray, (0, 0), 12)
     )
-    patch_mask = Image.new("L", patch.size, 0)
-    ImageDraw.Draw(patch_mask).ellipse(
-        (0, 0, patch_width - 1, patch_height - 1),
-        fill=118,
+    mask = (contrast > 5).astype(np.uint8) * 255
+    mask[440:] = 0
+    mask = cv2.morphologyEx(
+        mask, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8)
     )
-    patch_mask = patch_mask.filter(ImageFilter.GaussianBlur(6))
-    patch_alpha = (
-        np.asarray(patch_mask).astype(np.float32) / 255.0
-    )[:, :, None]
-    patch_pixels = np.asarray(patch).astype(np.float32)
-    patch_x = width // 4
-    patch_y = height // 18
-    destination = texture[
-        patch_y:patch_y + patch_height,
-        patch_x:patch_x + patch_width,
-    ].astype(np.float32)
-    destination = (
-        destination * (1.0 - patch_alpha)
-        + patch_pixels * patch_alpha
+    contours, _ = cv2.findContours(
+        mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE
     )
-    texture[
-        patch_y:patch_y + patch_height,
-        patch_x:patch_x + patch_width,
-    ] = np.clip(destination, 0, 255).astype(np.uint8)
+    candidates = []
+    for contour in contours:
+        if len(contour) < 30:
+            continue
+        ellipse = cv2.fitEllipse(contour)
+        (center_x, center_y), (axis_x, axis_y), _ = ellipse
+        if (
+            30 < min(axis_x, axis_y)
+            and max(axis_x, axis_y) < 180
+            and min(axis_x, axis_y) / max(axis_x, axis_y) > 0.4
+            and 80 < center_x < 430
+            and 60 < center_y < 370
+        ):
+            candidates.append((len(contour), ellipse))
+    if not candidates:
+        return emission
 
-    strip_height = max(1, height // 3)
-    source = source.resize((width, strip_height), Image.Resampling.BILINEAR)
-    aurora = np.asarray(source).astype(np.float32)
-    brightness = aurora.max(axis=2)
-    alpha = np.clip((brightness - 95.0) / 130.0, 0.0, 0.72)[:, :, None]
-    tint = aurora * np.array([0.75, 1.15, 1.2], dtype=np.float32)
-    y_start = height // 8
-    y_end = min(height, y_start + strip_height)
-    region = texture[y_start:y_end].astype(np.float32)
-    region = region * (1.0 - alpha[:y_end - y_start]) + tint[:y_end - y_start] * alpha[:y_end - y_start]
-    texture[y_start:y_end] = np.clip(region, 0, 255).astype(np.uint8)
-    return texture
+    _, ellipse = max(candidates, key=lambda candidate: candidate[0])
+    (center_x, center_y), (axis_x, axis_y), angle = ellipse
+    latitude = np.linspace(90, -90, height, dtype=np.float32)[:, None]
+    longitude = np.linspace(-math.pi, math.pi, width, dtype=np.float32)[None, :]
+    # Illustrative polar registration: the fitted oval lies at ~70 degrees N.
+    polar_radius = (90 - latitude) / 20
+    ellipse_x = polar_radius * np.cos(longitude) * axis_x / 2
+    ellipse_y = polar_radius * np.sin(longitude) * axis_y / 2
+    rotation = math.radians(angle)
+    map_x = center_x + ellipse_x * math.cos(rotation) - ellipse_y * math.sin(rotation)
+    map_y = center_y + ellipse_x * math.sin(rotation) + ellipse_y * math.cos(rotation)
+    signal = cv2.remap(
+        contrast,
+        map_x.astype(np.float32),
+        map_y.astype(np.float32),
+        cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    polar_band = (
+        np.clip((latitude - 58) / 4, 0, 1)
+        * np.clip((82 - latitude) / 4, 0, 1)
+    )
+    return np.clip((signal - 3) / 16, 0, 0.9) * polar_band
 
 
-def _camera_basis(current=None, follow_satellite=False):
+def _texture_with_aurora(uvi_frame, width, height):
+    texture = np.asarray(_earth_texture(width, height)).astype(np.float32)
+    emission = _aurora_emission(uvi_frame, width, height)
+    glow_color = np.array([65, 220, 245], dtype=np.float32)
+    return np.clip(
+        texture + emission[:, :, None] * glow_color, 0, 255
+    ).astype(np.uint8)
+
+
+def _camera_basis(current=None, follow_satellite=False, north=None):
+    north = np.array([0.0, 0.0, 1.0]) if north is None else np.asarray(north)
+    reference = np.array([0.0, 1.0, 0.0])
+    reference -= np.dot(reference, north) * north
+    reference /= np.linalg.norm(reference)
+    reference_right = np.cross(reference, north)
     azimuth = 0.0
     if follow_satellite and current is not None:
-        azimuth = math.atan2(current[0], current[1])
+        azimuth = math.atan2(
+            np.dot(current, reference_right), np.dot(current, reference)
+        )
     latitude = math.radians(65)
-    right = np.array([math.cos(azimuth), -math.sin(azimuth), 0.0])
-    front = np.array([
-        math.sin(azimuth) * math.cos(latitude),
-        math.cos(azimuth) * math.cos(latitude),
-        math.sin(latitude),
-    ])
+    right = math.cos(azimuth) * reference_right - math.sin(azimuth) * reference
+    equatorial = math.sin(azimuth) * reference_right + math.cos(azimuth) * reference
+    front = math.cos(latitude) * equatorial + math.sin(latitude) * north
     up = np.cross(right, front)
     return right, up, front
 
@@ -504,7 +578,11 @@ def render_orbit_scene(
     current = position_for_video_frame(
         track or {}, frame_index, frame_count
     )
-    camera = _camera_basis(current, follow_satellite)
+    timestamp = video_frame_time(track or {}, frame_index, frame_count)
+    earth_matrix = (
+        earth_fixed_from_gse(timestamp) if timestamp is not None else np.eye(3)
+    )
+    camera = _camera_basis(current, follow_satellite, earth_matrix[2])
     center, radius = _scene_geometry(width, height)
     globe_size = radius * 2 + 1
     texture = _texture_with_aurora(uvi_frame, 720, 360)
@@ -519,12 +597,9 @@ def render_orbit_scene(
         + vertical[:, :, None] * up
         + depth[:, :, None] * front
     )
-    longitude = (
-        np.arctan2(world[:, :, 0], world[:, :, 1])
-        + earth_rotation_angle(frame_index, frame_count)
-        + math.pi
-    ) % math.tau - math.pi
-    latitude = np.arcsin(np.clip(world[:, :, 2], -1.0, 1.0))
+    earth_fixed = world @ earth_matrix.T
+    longitude = np.arctan2(earth_fixed[:, :, 1], earth_fixed[:, :, 0])
+    latitude = np.arcsin(np.clip(earth_fixed[:, :, 2], -1.0, 1.0))
     tex_x = np.clip(
         ((longitude + math.pi) / (2 * math.pi) * (texture.shape[1] - 1)).astype(int),
         0,
@@ -536,9 +611,7 @@ def render_orbit_scene(
         texture.shape[0] - 1,
     )
     globe = texture[tex_y, tex_x].copy()
-    illumination = (
-        horizontal * 0.56 + depth * 0.72 + vertical * 0.22
-    )
+    illumination = world[:, :, 0]
     shade = 0.38 + 0.62 * np.clip(illumination, 0.0, 1.0)
     base_texture = np.asarray(_earth_texture(720, 360))
     aurora_brightness = np.max(
@@ -576,10 +649,7 @@ def render_orbit_scene(
     )
     draw = ImageDraw.Draw(image)
 
-    orbit_fraction = min(
-        1.0, max(0.0, frame_index / max(frame_count - 1, 1))
-    )
-    orbit_seconds = orbit_fraction * ORBIT_DAY_SECONDS
+    orbit_seconds = _video_frame_seconds(track or {}, frame_index, frame_count)
     points = list((track or {}).get("points") or [])
     if current is not None and points:
         insert_at = bisect.bisect_left(
@@ -661,15 +731,9 @@ def render_orbit_scene(
                 width=2,
             )
         altitude = max(0.0, distance - EARTH_RADIUS_KM)
-        start = datetime.fromisoformat(
-            (track or {}).get("date", date.today().isoformat())
-        ).replace(tzinfo=timezone.utc)
-        seconds = (
-            min(1.0, max(0.0, frame_index / max(frame_count - 1, 1)))
-            * ORBIT_DAY_SECONDS
-        )
-        time_label = (start + timedelta(seconds=seconds)).strftime(
-            "%H:%M:%S UTC"
+        time_label = (
+            timestamp.strftime("%H:%M:%S UTC")
+            if timestamp is not None else "UTC unavailable"
         )
         draw.text(
             (12, height - 31),
@@ -706,6 +770,15 @@ def render_orbit_scene(
         f"SMILE ORBIT   /   {coordinate_frame}   /   {source_agency}",
         fill=(121, 218, 247, 255),
     )
+    if uvi_frame is not None:
+        aurora_label = (
+            "Aurora: illustrative, not geolocated"
+            if np.any(aurora_brightness > 0)
+            else "No auroral oval resolved"
+        )
+        draw.text(
+            (12, 28), aurora_label, fill=(242, 190, 141, 255)
+        )
     draw.text(
         (width - 92, 11),
         "NOT TO SCALE",

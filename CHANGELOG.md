@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.3] - 2026-12-19
+
+### Added
+
+- Show a persistent note below the globe identifying the approximate aurora
+  and listing the calibration, image geometry, alignment, attitude conventions
+  and emission-height model needed for real geolocation.
+
+### Fixed
+
+- Isolate the UVI oval instead of copying the quick-look background onto the
+  Earth; show the result as an explicitly illustrative circumpolar band.
+- Orient continents and sunlight in the orbit's GSE frame using the observation
+  UTC and an astronomical Earth-fixed transform. Record actual UVI frame times
+  for satellite interpolation rather than stretching playback to a full day.
+
 ## [1.11.2] - 2026-12-19
 
 ### Added
@@ -34,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the render loop of `_worker_download` was renamed to `source_img` to
   avoid shadowing the new `source` parameter.
 
-[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v1.11.2...HEAD
+[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v1.11.3...HEAD
+[1.11.3]: https://github.com/davidglt/smile_uvi/compare/v1.11.2...v1.11.3
 [1.11.2]: https://github.com/davidglt/smile_uvi/compare/v1.11.1...v1.11.2
 [1.11.1]: https://github.com/dragonit-es/smile_uvi/compare/v1.11...v1.11.1

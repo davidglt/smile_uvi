@@ -7,7 +7,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 1.11.5
+**Version:** 1.11.6
 
 ## Features
 
@@ -75,8 +75,9 @@ inspection.
   clickable URL, **Check** button, and a **Manual** / **Every 60 s**
   auto-check dropdown; the radio button on each side selects the archive
   used for queries and downloads.
-- **About** dialog showing version, author, license, and a button to open
-  the LICENSE file.
+- **About** dialog summarizing archive sources, synchronized UVI/MAG videos,
+  orbit and telemetry features, and scientific limitations, alongside version,
+  author, license, and a button to open the LICENSE file.
 
 ## Requirements
 

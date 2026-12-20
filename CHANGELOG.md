@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.6] - 2026-12-20
+
+### Changed
+
+- Refresh the About dialog with current archive sources, video, orbit and
+  telemetry capabilities, and explicit scientific limitations.
+
 ## [1.11.5] - 2026-12-20
 
 ### Changed
@@ -102,7 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the render loop of `_worker_download` was renamed to `source_img` to
   avoid shadowing the new `source` parameter.
 
-[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v1.11.5...HEAD
+[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v1.11.6...HEAD
+[1.11.6]: https://github.com/davidglt/smile_uvi/compare/v1.11.5...v1.11.6
 [1.11.5]: https://github.com/davidglt/smile_uvi/compare/v1.11.4...v1.11.5
 [1.11.4]: https://github.com/davidglt/smile_uvi/compare/v1.11.3...v1.11.4
 [1.11.3]: https://github.com/davidglt/smile_uvi/compare/v1.11.2...v1.11.3

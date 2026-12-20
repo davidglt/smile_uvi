@@ -190,7 +190,7 @@ class TestVersionBump(unittest.TestCase):
     """Check the current application version."""
 
     def test_version(self):
-        self.assertEqual(smile_uvi.__version__, "1.11.5")
+        self.assertEqual(smile_uvi.__version__, "1.11.6")
 
 
 if __name__ == "__main__":

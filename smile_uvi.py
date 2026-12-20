@@ -42,7 +42,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "1.11.5"
+__version__ = "1.11.6"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -2323,27 +2323,44 @@ class SmileUviApp:
         self.root.mainloop()
 
     def _show_about(self):
-        """Show the About dialog with credits and license info."""
+        """Show current capabilities, scientific limits, credits and license."""
         dlg = tk.Toplevel(self.root)
         dlg.title("About SMILE UVI")
-        dlg.geometry("320x420")
+        dlg.geometry("520x600")
         dlg.resizable(False, False)
         dlg.transient(self.root)
         dlg.grab_set()
 
         ttk.Label(
-            dlg, text="SMILE UVI – Daily Sampler",
+            dlg, text="SMILE UVI - Video & Orbit Viewer",
             font=("Segoe UI", 13, "bold"),
         ).pack(pady=(16, 4))
         ttk.Label(
             dlg,
             text=(
-                "Download daily UVI quick-look frames from the\n"
-                "ESA SMILE mission archive, render them with\n"
-                "the MAG daily plot, and produce a short MP4."
+                "Explore SMILE UVI quick-look imagery from ESA and "
+                "CNSA/NSSDC archives. Download daily frames and create "
+                "synchronized UVI/MAG MP4 videos.\n\n"
+                "View satellite motion with predictive or measured GSE "
+                "orbits, measured attitude and selectable telemetry. "
+                "The Earth follows observation UTC; the UVI oval is "
+                "shown as an illustrative polar band."
             ),
-            justify=tk.CENTER,
-        ).pack(pady=(0, 12))
+            wraplength=480,
+            justify=tk.LEFT,
+        ).pack(padx=20, pady=(0, 12))
+
+        ttk.Label(
+            dlg,
+            text=(
+                "Scientific status: the globe is not to scale and the "
+                "aurora is not geolocated. Experimental camera projection "
+                "is unvalidated and off by default. The scientific-method "
+                "note documents assumptions and missing calibration."
+            ),
+            wraplength=480,
+            justify=tk.LEFT,
+        ).pack(padx=20, pady=(0, 16))
 
         ttk.Label(
             dlg,

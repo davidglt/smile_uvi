@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.5] - 2026-12-20
+
+### Changed
+
+- Place telemetry in side columns around the Earth/orbit scene instead of
+  reserving a bottom footer, increasing the globe size in short panels while
+  keeping labels and the complete compressed orbit in separate areas.
+- Group GSE coordinates, measured attitude and sub-satellite coordinates into
+  one check each; clarify that the distance is measured to Earth's centre.
+- Default to UTC, altitude, sub-satellite latitude/longitude and image ellipse
+  eccentricity, keeping the other telemetry groups available but unchecked.
+
+### Fixed
+
+- Suppress supported Earth-limb arcs only where they are clearly separated
+  from the auroral ellipse, preserving nearby/overlapping signal and uncertain
+  cases instead of projecting the separated limb as a second auroral ring.
+
 ## [1.11.4] - 2026-12-19
 
 ### Added
@@ -84,7 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the render loop of `_worker_download` was renamed to `source_img` to
   avoid shadowing the new `source` parameter.
 
-[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v1.11.4...HEAD
+[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v1.11.5...HEAD
+[1.11.5]: https://github.com/davidglt/smile_uvi/compare/v1.11.4...v1.11.5
 [1.11.4]: https://github.com/davidglt/smile_uvi/compare/v1.11.3...v1.11.4
 [1.11.3]: https://github.com/davidglt/smile_uvi/compare/v1.11.2...v1.11.3
 [1.11.2]: https://github.com/davidglt/smile_uvi/compare/v1.11.1...v1.11.2

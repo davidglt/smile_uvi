@@ -7,7 +7,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 1.11.4
+**Version:** 1.11.5
 
 ## Features
 
@@ -45,12 +45,21 @@ inspection.
   **Follow satellite** rotates the observer around the polar region with the
   satellite; uncheck it to return to the stable view. Aurora highlights remain
   luminous even on the shaded side of the globe.
-- **Display satellite telemetry** in two balanced blocks below the globe:
+- **Display satellite telemetry** in three logical columns: left telemetry,
+  central Earth/orbit scene and right telemetry. No telemetry footer reduces
+  the scene's available height. Labels and values occupy separate lines in
+  the side columns, with responsive font sizing and a central area reserved
+  for the complete compressed orbit:
   UTC, approximate altitude, GSE X/Y/Z (km), agency and orbit type on the left;
   geocentric sub-satellite latitude/longitude, Earth-centre distance, image-oval
-  eccentricity and measured GSE attitude X/Y/Z angles on the right. Individual
-  checks between the image and note show or hide each value without resetting
+  eccentricity and measured GSE attitude X/Y/Z angles on the right.
+  Checks between the image and note show or hide telemetry without resetting
   playback. **Download** also retrieves the selected agency's `MEAS-ATT` CDF.
+  **GSE**, **ATT** and **Lat/Lon** each have one check for their complete group.
+  Each group stays on a single side. Only UTC, altitude, sub-satellite
+  latitude/longitude and image ellipse eccentricity are selected by default.
+  **Earth-centre distance** is the satellite's distance to Earth's centre,
+  not its altitude or its distance to the aurora.
 - **Estimate a fixed camera**, experimentally, from several image ovals and
   measured quaternions. Only sufficiently consistent fits are used for
   emission-only ray projection; otherwise the illustrative polar band remains.
@@ -175,6 +184,12 @@ deep-space background, planet limb and captions are not
 copied onto the Earth. Its approximate latitude (~70 degrees north), longitude
 registration and cyan display colour must not be interpreted as measurements.
 When no oval can be resolved, the view reports that instead of drawing one.
+An image-space disk circle and an interior/space brightness step identify
+recognizable Earth-limb arcs and their connected bright continuation. They
+are suppressed only where
+it is clearly separated from the fitted auroral ellipse. Nearby or overlapping
+segments and uncertain disk fits are preserved to avoid losing information.
+This is a conservative heuristic, not a calibrated emission/reflection separation.
 
 The experimental camera fit assumes a rigid camera at the satellite position,
 a spherical Earth of radius 6371 km, a circular oval centred on the geographic

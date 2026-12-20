@@ -20,7 +20,7 @@ establish geographic accuracy.
 | UTC | Catalogue UVI product `begin_time`, not a verified exposure midpoint. Missing-image slots use estimated slot centres, marked `~`; older metadata may not contain per-frame estimation flags. |
 | ATT X/Y/Z | `MEAS-ATT` `ATTITUDE_GSE` components, in degrees. The Euler sequence and optical interpretation are not independently verified; do not call them UVI roll/pitch/yaw. |
 | Quaternions | `Quaternion_GSE`, with verified `qx,qy,qz,qw` labels and GSE metadata; the direction of the frame rotation is not independently verified. |
-| Range | Euclidean distance from the satellite position to the Earth's centre. |
+| Earth-centre distance | Euclidean distance from the satellite position to the Earth's centre (previously labelled Range). |
 | Altitude | Range minus 6371 km, using a sphere; not WGS84 ellipsoidal height. |
 | Sub-satellite latitude | Geocentric latitude of the satellite's Earth-fixed radial direction; not an aurora coordinate. |
 | Sub-satellite longitude | Earth-fixed longitude, east-positive, in the interval -180 to +180 degrees. |
@@ -68,6 +68,29 @@ For fitted semiaxes `a >= b > 0`, image ellipse eccentricity is
 Projection, genuine auroral shape, missing arcs, contrast processing and fitting
 bias can all affect this value. Its uncertainty and detection bias are not yet
 quantified. A missing detection is reported, not replaced with an older oval.
+
+The apparent Earth limb is detected separately using image-space circle
+candidates and robust radial fitting. A candidate needs enough visible boundary,
+a brighter disk interior than space and small circle residuals. Only a narrow
+12-pixel boundary band seeds connected bright arcs (contrast >5, 3-pixel
+morphological closing, components of at least 80 pixels). The band and connected
+arcs are masked only where an ellipse-scaled separation proxy exceeds 20 pixels
+in the normalized image. This proxy uses the smaller
+semiaxis, conservatively underestimating separation along the major axis.
+Close/overlapping segments, unsupported disk fits and outer arcs without a
+disk/space brightness step remain untouched. These are engineering thresholds,
+not calibrated classifications: a true auroral arc coincident with the limb
+cannot be distinguished photometrically by this method.
+
+Circle candidates use a 256-pixel downsampled image and radii corresponding to
+140-420 pixels at full normalized resolution. Radial gradients are sampled over
+720 directions in a +/-32-pixel neighbourhood; at least 100 points within
+12 pixels of the initial circle are required. Robust fitting uses `soft_l1`
+loss with scale 2. One outlier-refit is allowed only if at least 100 points and
+70% of the original points agree within 5 pixels. Median and 90th-percentile
+circle residuals must be at most 2.5 and 5 pixels. At least 180 directions must
+be visible; a positive interior/space difference greater than 5 grayscale
+levels must support at least 100 directions and 40% of those visible.
 
 Only detected local-contrast emission is shown. Display colour and intensity
 are illustrative, not radiometrically calibrated auroral brightness.

@@ -11,6 +11,7 @@ import numpy as np
 import cv2
 from cdflib import CDF, cdfepoch
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from scipy.optimize import least_squares
 
 from smile_camera import camera_pixels_to_earth, fit_fixed_camera
 import astropy.units as u
@@ -28,10 +29,18 @@ OVERLAY_PARAMETERS = (
     ("utc", "UTC"), ("altitude", "Altitude"),
     ("x", "X GSE"), ("y", "Y GSE"), ("z", "Z GSE"),
     ("latitude", "Sub-satellite latitude"), ("longitude", "Sub-satellite longitude"),
-    ("range", "Range"), ("eccentricity", "Image ellipse eccentricity"),
+    ("range", "Earth-centre distance"), ("eccentricity", "Image ellipse eccentricity"),
     ("attitude_x", "ATT X"),
     ("attitude_y", "ATT Y"), ("attitude_z", "ATT Z"),
     ("agency", "Agency"), ("orbit_type", "Orbit type"),
+)
+OVERLAY_GROUPS = (
+    ("UTC", ("utc",)), ("Altitude", ("altitude",)),
+    ("GSE", ("x", "y", "z")), ("Lat/Lon", ("latitude", "longitude")),
+    ("Earth-centre distance", ("range",)),
+    ("Image ellipse eccentricity", ("eccentricity",)),
+    ("ATT", ("attitude_x", "attitude_y", "attitude_z")),
+    ("Agency", ("agency",)), ("Orbit type", ("orbit_type",)),
 )
 
 
@@ -523,6 +532,118 @@ def normalize_uvi_frame(uvi_frame):
     ))
 
 
+def _earth_limb_mask(gray, ellipse, contrast):
+    """Mask a supported disk boundary only where it is well outside the oval."""
+    mask = np.zeros(gray.shape, dtype=bool)
+    smooth = cv2.GaussianBlur(gray, (0, 0), 3)
+    small = cv2.resize(smooth, (256, 256), interpolation=cv2.INTER_AREA)
+    circles = cv2.HoughCircles(
+        small.astype(np.uint8), cv2.HOUGH_GRADIENT, 1.5, 40,
+        param1=20, param2=30, minRadius=70, maxRadius=210,
+    )
+    if circles is None:
+        return mask
+    angles = np.linspace(0, 2 * math.pi, 720, endpoint=False)
+    cosine, sine = np.cos(angles), np.sin(angles)
+    best = None
+    for center_x, center_y, radius in circles[0][:4] * 2:
+        if not (
+            64 <= center_x <= 448 and 64 <= center_y <= 448 and 135 <= radius <= 420
+        ):
+            continue
+        radii = radius + np.arange(-32, 33)
+        map_x = center_x + radii[:, None] * cosine
+        map_y = center_y + radii[:, None] * sine
+        profile = cv2.remap(
+            smooth, map_x.astype(np.float32), map_y.astype(np.float32),
+            cv2.INTER_LINEAR,
+        )
+        gradient = profile[:-4] - profile[4:]
+        peak = np.argmax(gradient, axis=0) + 2
+        columns = np.arange(len(angles))
+        x, y = map_x[peak, columns], map_y[peak, columns]
+        valid = (
+            (x >= 14) & (x < 498) & (y >= 14) & (y < 426)
+            & (gradient[peak - 2, columns] > 2)
+        )
+        points = np.column_stack((x[valid], y[valid]))
+        initial_error = np.abs(np.hypot(
+            points[:, 0] - center_x, points[:, 1] - center_y
+        ) - radius)
+        points = points[initial_error <= 12]
+        if len(points) < 100:
+            continue
+
+        def residual(parameters):
+            cx, cy, r = parameters
+            return np.hypot(points[:, 0] - cx, points[:, 1] - cy) - r
+
+        fit = least_squares(
+            residual, [center_x, center_y, radius],
+            bounds=([0, 0, 135], [512, 512, 420]),
+            loss="soft_l1", f_scale=2, max_nfev=60,
+        )
+        errors = np.abs(residual(fit.x))
+        inliers = errors <= 5
+        if fit.success and np.any(~inliers):
+            if np.count_nonzero(inliers) < max(100, 0.7 * len(points)):
+                continue
+            points = points[inliers]
+            fit = least_squares(
+                residual, fit.x, bounds=([0, 0, 135], [512, 512, 420]),
+                loss="soft_l1", f_scale=2, max_nfev=60,
+            )
+            errors = np.abs(residual(fit.x))
+        if not fit.success or np.median(errors) > 2.5 or np.quantile(errors, 0.9) > 5:
+            continue
+        cx, cy, r = fit.x
+        inner_x, inner_y = cx + (r - 14) * cosine, cy + (r - 14) * sine
+        outer_x, outer_y = cx + (r + 14) * cosine, cy + (r + 14) * sine
+        visible = (
+            (inner_x >= 0) & (inner_x < 512) & (outer_x >= 0) & (outer_x < 512)
+            & (inner_y >= 0) & (inner_y < 440) & (outer_y >= 0) & (outer_y < 440)
+        )
+        inside = cv2.remap(
+            smooth, inner_x.astype(np.float32)[None, :],
+            inner_y.astype(np.float32)[None, :], cv2.INTER_LINEAR,
+        )[0]
+        outside = cv2.remap(
+            smooth, outer_x.astype(np.float32)[None, :],
+            outer_y.astype(np.float32)[None, :], cv2.INTER_LINEAR,
+        )[0]
+        support = visible & (inside - outside > 5)
+        if np.count_nonzero(visible) < 180 or np.count_nonzero(support) < max(
+            100, 0.4 * np.count_nonzero(visible)
+        ):
+            continue
+        score = np.count_nonzero(support) / (1 + np.median(errors))
+        if best is None or score > best[0]:
+            best = (score, cx, cy, r)
+    if best is None:
+        return mask
+    _, cx, cy, radius = best
+    y, x = np.indices(gray.shape)
+    mask = np.abs(np.hypot(x - cx, y - cy) - radius) <= 12
+    bright = cv2.morphologyEx(
+        (contrast > 5).astype(np.uint8), cv2.MORPH_CLOSE,
+        np.ones((3, 3), dtype=np.uint8),
+    )
+    bright[440:] = 0
+    _, labels, statistics, _ = cv2.connectedComponentsWithStats(bright, connectivity=8)
+    seeded = np.unique(labels[mask & (bright > 0)])
+    seeded = seeded[(seeded != 0) & (statistics[seeded, cv2.CC_STAT_AREA] >= 80)]
+    mask |= np.isin(labels, seeded)
+    (oval_x, oval_y), (axis_x, axis_y), angle = ellipse
+    rotation = math.radians(angle)
+    dx, dy = x - oval_x, y - oval_y
+    ellipse_x = dx * math.cos(rotation) + dy * math.sin(rotation)
+    ellipse_y = -dx * math.sin(rotation) + dy * math.cos(rotation)
+    oval_radius = np.sqrt((ellipse_x / (axis_x / 2)) ** 2 + (ellipse_y / (axis_y / 2)) ** 2)
+    # This conservative distance proxy underestimates separation along the major axis.
+    separation = np.abs(oval_radius - 1) * min(axis_x, axis_y) / 2
+    return mask & (separation > 20) & (y < 440)
+
+
 def _aurora_features(uvi_frame):
     """Extract contrast and a validated ellipse in normalized quick-look pixels."""
     if uvi_frame is None:
@@ -573,6 +694,7 @@ def _aurora_features(uvi_frame):
         return contrast, None
 
     _, ellipse = max(candidates, key=lambda candidate: candidate[0])
+    contrast[_earth_limb_mask(gray, ellipse, contrast)] = 0
     return contrast, ellipse
 
 
@@ -692,11 +814,15 @@ def _camera_basis(current=None, follow_satellite=False, north=None):
     return right, up, front
 
 
-def _scene_geometry(width, height, footer_height=36):
-    top, bottom = 44, height - footer_height - 16
-    center = (width // 2, (top + bottom) // 2)
+def _scene_geometry(width, height, footer_height=36, scene_box=None):
+    left, top, right, bottom = (
+        (20, 44, width - 20, height - footer_height - 16)
+        if scene_box is None else scene_box
+    )
+    center = ((left + right) // 2, (top + bottom) // 2)
     # The compressed orbit extends at most 1.58 Earth radii.
-    radius = max(1, int(min(width - 40, bottom - top - 16) / 3.16))
+    available_width = right - left - (16 if scene_box is not None else 0)
+    radius = max(1, int(min(available_width, bottom - top - 16) / 3.16))
     return center, radius
 
 
@@ -799,7 +925,7 @@ def satellite_overlay_lines(
     if current is not None:
         distance = math.sqrt(sum(value * value for value in current))
         values["altitude"] = f"Alt ~{max(0, distance - EARTH_RADIUS_KM):,.0f} km"
-        values["range"] = f"Range {distance:,.0f} km"
+        values["range"] = f"Earth-centre dist. {distance:,.0f} km"
         for key, value in zip(("x", "y", "z"), current):
             values[key] = f"{key.upper()} {value:+,.0f} km"
         if timestamp is not None:
@@ -834,21 +960,51 @@ def satellite_overlay_lines(
     )
 
 
+def _side_overlay_lines(lines):
+    result = []
+    for text in lines:
+        if text.endswith(" UTC"):
+            result.append(text)
+            continue
+        if ": " in text:
+            label, value = text.split(": ", 1)
+        elif text == "UTC unavailable":
+            label, value = "UTC", "unavailable"
+        else:
+            label, number, unit = text.rsplit(" ", 2)
+            value = f"{number} {unit}"
+        label = {
+            "Sub-satellite latitude": "Subsat lat (geoc.)",
+            "Sub-satellite longitude": "Subsat lon",
+        }.get(label, label)
+        result.extend((label, value))
+    return result
+
+
 def _overlay_layout(width, height, left, right):
     for font_size in range(10, 4, -1):
         font = ImageFont.load_default(size=font_size)
         left_width = max(
-            font.getlength("X -9,999,999 km"), font.getlength("Source: CNSA/NSSDC")
+            font.getlength("-9,999,999 km"), font.getlength("CNSA/NSSDC"),
+            max((font.getlength(line) for line in left), default=0),
         ) if left else 0
         right_width = max(
-            font.getlength("Subsat lat (geoc.) -90.00 deg"),
-            font.getlength("Eccentricity (image) 0.999"),
+            font.getlength("Subsat lat (geoc.)"), font.getlength("-180.00 deg"),
+            max((font.getlength(line) for line in right), default=0),
         ) if right else 0
-        line_height = font_size + 4
-        footer_height = max(len(left), len(right)) * line_height + 16
-        if left_width + right_width + 36 <= width and footer_height <= height - 64:
-            return font, line_height, footer_height
-    return font, line_height, footer_height
+        line_height = font_size + 2
+        scene_box = (
+            8 + math.ceil(left_width) + (8 if left else 0),
+            44,
+            width - 8 - math.ceil(right_width) - (8 if right else 0),
+            height - 16,
+        )
+        if (
+            scene_box[2] - scene_box[0] >= width * 0.45
+            and max(len(left), len(right)) * line_height <= height - 60
+        ):
+            break
+    return font, line_height, scene_box
 
 
 def render_orbit_scene(
@@ -894,10 +1050,12 @@ def render_orbit_scene(
     left_overlay, right_overlay = satellite_overlay_lines(
         track or {}, frame_index, frame_count, visible_parameters, features[1]
     )
-    overlay_font, line_height, footer_height = _overlay_layout(
+    left_overlay = _side_overlay_lines(left_overlay)
+    right_overlay = _side_overlay_lines(right_overlay)
+    overlay_font, line_height, scene_box = _overlay_layout(
         width, height, left_overlay, right_overlay
     )
-    center, radius = _scene_geometry(width, height, footer_height)
+    center, radius = _scene_geometry(width, height, scene_box=scene_box)
     globe_size = radius * 2 + 1
     estimated_emission = (
         _estimated_aurora_emission(
@@ -1052,15 +1210,17 @@ def render_orbit_scene(
                 outline=(46, 214, 255, 255),
                 width=2,
             )
+    left_top = 44 + max(0, (height - 60 - len(left_overlay) * line_height) // 2)
+    right_top = 44 + max(0, (height - 60 - len(right_overlay) * line_height) // 2)
     for row, text in enumerate(left_overlay):
         draw.text(
-            (12, height - footer_height + row * line_height),
+            (8, left_top + row * line_height),
             text, font=overlay_font, fill=(190, 224, 242, 255),
         )
     for row, text in enumerate(right_overlay):
         draw.text(
-            (width - 12 - overlay_font.getlength(text),
-             height - footer_height + row * line_height),
+            (width - 8 - overlay_font.getlength(text),
+             right_top + row * line_height),
             text, font=overlay_font, fill=(190, 224, 242, 255),
         )
     coordinate_frame = (track or {}).get("coordinate_frame", "GSE")

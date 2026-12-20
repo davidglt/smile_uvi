@@ -30,7 +30,7 @@ from smile_orbit import parse_oem_orbit, render_orbit_scene
 from smile_orbit import parse_nssdc_orbit_cdf, select_nssdc_orbit_product
 from smile_orbit import fit_camera_for_video, normalize_uvi_frame
 from smile_orbit import parse_attitude_cdf, select_attitude_product
-from smile_orbit import OVERLAY_PARAMETERS, select_orbit_product
+from smile_orbit import OVERLAY_GROUPS, select_orbit_product
 from smile_sampling import DAY_SECONDS, parse_timestamp, select_samples
 
 
@@ -42,7 +42,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "1.11.4"
+__version__ = "1.11.5"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -1877,6 +1877,14 @@ class OrbitGlobeWidget(ttk.Frame):
             "Image ellipse eccentricity = sqrt(1 - (b/a)^2), a >= b: 0 is circular and values "
             "near 1 are elongated. This is the observed IMAGE ellipse, not "
             "the physical aurora's eccentricity or a unique camera inclination.\n\n"
+            "Earth-limb filtering: a separately fitted image-space disk circle "
+            "and an inside/outside brightness step identify the apparent limb. "
+            "A narrow 12-pixel boundary band identifies connected bright "
+            "limb/reflection arcs. They are removed only where a conservative "
+            "ellipse-distance proxy exceeds 20 pixels (512-pixel normalized "
+            "images). Close or overlapping limb/aurora segments are preserved, "
+            "as are uncertain disk fits. This heuristic is not a calibrated "
+            "separation of auroral emission from reflected light.\n\n"
             "Telemetry: latitude/longitude refer to the sub-satellite point, "
             "NOT the aurora. Latitude is geocentric on the spherical Earth; "
             "longitude is Earth-fixed and east-positive. Altitude is range "
@@ -1902,9 +1910,11 @@ class OrbitGlobeWidget(ttk.Frame):
         parameter_controls = ttk.Frame(self)
         parameter_controls.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
         self._visible_parameters = {}
-        for index, (key, label) in enumerate(OVERLAY_PARAMETERS):
-            variable = tk.BooleanVar(value=True)
-            self._visible_parameters[key] = variable
+        default_parameters = {"utc", "altitude", "latitude", "longitude", "eccentricity"}
+        for index, (label, keys) in enumerate(OVERLAY_GROUPS):
+            variable = tk.BooleanVar(value=all(key in default_parameters for key in keys))
+            for key in keys:
+                self._visible_parameters[key] = variable
             ttk.Checkbutton(
                 parameter_controls,
                 text=label,

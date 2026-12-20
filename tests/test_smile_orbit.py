@@ -21,6 +21,9 @@ from smile_orbit import (
     _earth_texture,
     _orbit_screen_points,
     _scene_geometry,
+    _overlay_layout,
+    _side_overlay_lines,
+    OVERLAY_GROUPS,
     _split_orbit_segments,
     _texture_with_aurora,
     earth_fixed_from_gse,
@@ -282,6 +285,50 @@ class TestMeasuredAttitude(unittest.TestCase):
 
 
 class TestSatelliteOverlay(unittest.TestCase):
+    def test_gse_attitude_and_subsatellite_groups_stay_on_one_side(self):
+        track = {
+            "date": "2026-12-18", "frame_times": ["2026-12-18T00:00:00Z"],
+            "points": [[0, 10000, 20000, 30000], [86400, 10000, 20000, 30000]],
+            "attitude": {"points": [[0, 10, 20, 30], [86400, 10, 20, 30]]},
+        }
+        for label, keys in OVERLAY_GROUPS:
+            if label not in {"GSE", "ATT", "Lat/Lon"}:
+                continue
+            left, right = satellite_overlay_lines(track, 0, 1, set(keys))
+            with self.subTest(group=label):
+                self.assertEqual(len(left) + len(right), len(keys))
+                if label == "GSE":
+                    self.assertEqual(right, [])
+                    self.assertEqual(left, ["X +10,000 km", "Y +20,000 km", "Z +30,000 km"])
+                else:
+                    self.assertEqual(left, [])
+
+    def test_three_columns_keep_telemetry_outside_a_larger_central_scene(self):
+        track = {
+            "date": "2026-12-18", "frame_times": ["2026-12-18T12:00:00Z"],
+            "points": [[0, 100000, -20000, 30000], [86400, 100000, -20000, 30000]],
+            "source_agency": "CNSA/NSSDC", "product_type": "MEAS-ORBIT",
+            "attitude": {"points": [[0, 10, 20, 30], [86400, 10, 20, 30]]},
+        }
+        left, right = satellite_overlay_lines(
+            track, 0, 1, ellipse=((250, 200), (60, 100), 30)
+        )
+        left, right = _side_overlay_lines(left), _side_overlay_lines(right)
+        for width, height in ((160, 160), (340, 240), (600, 240), (520, 540)):
+            font, line_height, box = _overlay_layout(width, height, left, right)
+            center, radius = _scene_geometry(width, height, scene_box=box)
+            with self.subTest(size=(width, height)):
+                self.assertLessEqual(8 + max(font.getlength(line) for line in left), box[0] - 8)
+                self.assertGreaterEqual(
+                    width - 8 - max(font.getlength(line) for line in right), box[2] + 8
+                )
+                self.assertGreaterEqual(center[0] - 1.58 * radius, box[0])
+                self.assertLessEqual(center[0] + 1.58 * radius, box[2])
+                self.assertLessEqual(max(len(left), len(right)) * line_height, height - 60)
+                if (width, height) == (340, 240):
+                    _, previous_radius = _scene_geometry(width, height, footer_height=114)
+                    self.assertGreaterEqual(radius, previous_radius * 1.5)
+
     def test_coordinates_use_physical_distance_and_earth_fixed_subpoint(self):
         timestamp = datetime(2026, 12, 18, tzinfo=timezone.utc)
         latitude, longitude = np.radians([30, 45])
@@ -301,7 +348,7 @@ class TestSatelliteOverlay(unittest.TestCase):
         self.assertEqual(left[-2:], ["Source: ESA", "Orbit: predictive"])
         self.assertEqual(len(left), 7)
         self.assertEqual(right, [
-            "Subsat lat (geoc.) +30.00 deg", "Subsat lon +45.00 deg", "Range 30,000 km",
+            "Subsat lat (geoc.) +30.00 deg", "Subsat lon +45.00 deg", "Earth-centre dist. 30,000 km",
             "Eccentricity: no ellipse",
             "ATT X +10.00 deg", "ATT Y +20.00 deg", "ATT Z +30.00 deg",
         ])
@@ -482,6 +529,70 @@ class TestOrbitRendering(unittest.TestCase):
         )
         emission = _aurora_emission(np.asarray(frame), 720, 360)
         self.assertEqual(np.count_nonzero(emission), 0)
+
+    @staticmethod
+    def _oval_with_outer_arc(planet):
+        frame = Image.new("RGB", (512, 512), (20, 60, 100))
+        draw = ImageDraw.Draw(frame)
+        if planet:
+            draw.ellipse((106, 80, 406, 380), fill=(30, 90, 150))
+        draw.ellipse(
+            (146, 130, 366, 330), outline=(155, 200, 235), width=8
+        )
+        draw.arc(
+            (106, 80, 406, 380), -80, 80, fill=(210, 240, 255), width=7
+        )
+        return np.asarray(frame)
+
+    def test_luminous_planet_limb_does_not_form_a_second_polar_ring(self):
+        emission = _aurora_emission(self._oval_with_outer_arc(True), 720, 360)
+        latitude = np.linspace(90, -90, 360)
+        self.assertLess(
+            np.count_nonzero(emission[(latitude >= 58) & (latitude <= 66)] > 0.1),
+            30,
+        )
+        self.assertGreater(
+            np.count_nonzero(emission[(latitude >= 68) & (latitude <= 74)] > 0.1),
+            500,
+        )
+
+    def test_outer_auroral_arc_on_uniform_background_is_not_removed_as_limb(self):
+        emission = _aurora_emission(self._oval_with_outer_arc(False), 720, 360)
+        latitude = np.linspace(90, -90, 360)
+        self.assertGreater(
+            np.count_nonzero(emission[(latitude >= 58) & (latitude <= 66)] > 0.1),
+            200,
+        )
+
+    def test_limb_close_to_the_auroral_ellipse_is_preserved(self):
+        frame = Image.new("RGB", (512, 512), (20, 60, 100))
+        draw = ImageDraw.Draw(frame)
+        draw.ellipse((116, 90, 396, 370), fill=(30, 90, 150))
+        draw.ellipse((128, 107, 384, 353), outline=(155, 200, 235), width=8)
+        draw.arc((116, 90, 396, 370), -40, 40, fill=(210, 240, 255), width=7)
+        contrast, ellipse = _aurora_features(np.asarray(frame))
+        self.assertIsNotNone(ellipse)
+        self.assertGreater(float(contrast[230, 394]), 25)
+
+    def test_reflected_arc_connected_to_limb_is_removed_away_from_oval(self):
+        frame = Image.new("RGB", (512, 512), (20, 60, 100))
+        draw = ImageDraw.Draw(frame)
+        draw.ellipse((16, 16, 496, 496), fill=(30, 90, 150))
+        draw.ellipse((255, 90, 365, 180), outline=(155, 200, 235), width=7)
+        draw.arc((142, 70, 502, 430), -110, 110, fill=(210, 240, 255), width=6)
+        source = np.asarray(frame)
+        features = _aurora_features(source)
+        emission = _aurora_emission(source, 720, 360, features=features)
+        latitude = np.linspace(90, -90, 360)
+        separation = np.abs((90 - latitude) / 20 - 1) * min(features[1][1]) / 2
+        self.assertLess(
+            np.count_nonzero(
+                emission[(latitude >= 58) & (latitude <= 65) & (separation > 20)] > 0.1
+            ), 30
+        )
+        self.assertGreater(
+            np.count_nonzero(emission[(latitude >= 68) & (latitude <= 74)] > 0.1), 500
+        )
 
     def test_earth_longitudes_follow_utc_in_the_gse_frame(self):
         noon = earth_fixed_from_gse(

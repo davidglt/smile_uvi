@@ -1,5 +1,6 @@
 
 
+<!-- Updated: 2026-12-20 -->
 # SMILE UVI – Daily Sampler
 
 A desktop GUI tool that downloads daily Ultra-Violet Imager (UVI) quick-look
@@ -297,12 +298,12 @@ button, and a mode dropdown:
 | Side | Archive | Probed endpoint |
 |---|---|---|
 | Left | ESA TAP server (`https://emds.esac.esa.int/service/tap`) | `/tap/capabilities`, `/tap/tables`, and a 1-row `/tap/sync` query |
-| Right | CNSA / NSSDC SMILE archive (`https://smile.nssdc.ac.cn`) | `POST /product/smile/quicklook/image/list.htm` with `limit=1` |
+| Right | CNSA / NSSDC SMILE archive (`https://smile.nssdc.ac.cn`) | `POST /product/smile/quicklook/image/list.htm` with `instrument=UVI` and `limit=1` |
 
 | Bulb | Meaning |
 |---|---|
-| Green | Service answers (NSSDC also reports how many products it indexes) |
-| Red — DOWN | Network error, or HTTP 5xx; HTTP 503 is reported as "server down or in maintenance" |
+| Green | Service answers (NSSDC requires JSON `success: true` and reports the UVI product count) |
+| Red — DOWN | Network error, HTTP 5xx, invalid JSON or an NSSDC API error; the detail identifies the failure |
 | Red — ROUTES CHANGED | The host replies but the endpoints return 404/405/410, i.e. the query paths moved |
 | Amber | A probe is in progress |
 

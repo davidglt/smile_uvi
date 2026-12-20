@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Updated: 2026-12-20
 """Offline checks for the sampler's plot calibration, timeline and downloads."""
 
 import io
@@ -7,8 +8,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import requests
 import numpy as np
 from PIL import Image, ImageDraw
 from urllib3 import HTTPResponse
@@ -16,6 +18,7 @@ from urllib3.connectionpool import HTTPSConnectionPool
 
 from smile_uvi import (
     SmileUviData, axis_calibration, gridline_columns, make_session, plan_layout,
+    check_nssdc_status, NSSDC_LIST_URL,
 )
 
 
@@ -124,3 +127,106 @@ class TestDownload(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Invalid PNG"):
                 self.data.download_product(self.session, self.product, self.root)
         self.assertEqual(list(self.root.iterdir()), [])
+
+
+class TestNssdcStatus(unittest.TestCase):
+    @patch('smile_uvi.requests.post')
+    def test_nssdc_status_ok(self, mock_post):
+        """Test that a successful response with success=True reports ok."""
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"success": True, "page": {"total": 100}}
+        mock_post.return_value = mock_response
+
+        state, detail = check_nssdc_status()
+        self.assertEqual(state, "ok")
+
+        # Verify request parameters
+        args, kwargs = mock_post.call_args
+        self.assertEqual(args[0], NSSDC_LIST_URL)
+        self.assertEqual(kwargs['data'].get("instrument"), "UVI")
+
+    @patch('smile_uvi.requests.post')
+    def test_nssdc_status_success_false(self, mock_post):
+        """Test that success=False reports down with an error code."""
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"success": False, "errorCode": "999"}
+        mock_post.return_value = mock_response
+
+        state, detail = check_nssdc_status()
+        self.assertEqual(state, "down")
+        self.assertIn("999", detail)
+
+    @patch('smile_uvi.requests.post')
+    def test_nssdc_status_timeout(self, mock_post):
+        """Test that a request timeout reports down."""
+        mock_post.side_effect = requests.exceptions.Timeout("Timeout")
+        state, detail = check_nssdc_status()
+        self.assertEqual(state, "down")
+        self.assertIn("Timeout", detail)
+
+    @patch('smile_uvi.requests.post')
+    def test_nssdc_status_invalid_json(self, mock_post):
+        """Test that invalid JSON response reports down."""
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.side_effect = ValueError("Invalid JSON")
+        mock_post.return_value = mock_response
+
+        state, detail = check_nssdc_status()
+        self.assertEqual(state, "down")
+        self.assertIn("invalid JSON", detail)
+
+    @patch('smile_uvi.requests.post')
+    def test_nssdc_status_moved(self, mock_post):
+        """Test that 404, 405, and 410 codes report moved."""
+        for code in (404, 405, 410):
+            mock_response = MagicMock()
+            mock_response.status_code = code
+            mock_post.return_value = mock_response
+            state, detail = check_nssdc_status()
+            self.assertEqual(state, "moved")
+            self.assertIn(f"HTTP {code}", detail)
+
+    @patch('smile_uvi.requests.post')
+    def test_nssdc_status_server_error(self, mock_post):
+        for code in (500, 501, 502, 503, 504, 599):
+            with self.subTest(code=code):
+                mock_post.return_value = MagicMock(status_code=code)
+                state, detail = check_nssdc_status()
+                self.assertEqual(state, "down")
+                self.assertIn(f"HTTP {code}", detail)
+                self.assertIn("server error", detail)
+
+    @patch('smile_uvi.requests.post')
+    def test_nssdc_status_missing_success(self, mock_post):
+        """Test that a missing success key reports down (requirement)."""
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"page": {"total": 100}}
+        mock_post.return_value = mock_response
+
+        state, detail = check_nssdc_status()
+        self.assertEqual(state, "down")
+
+    @patch('smile_uvi.requests.post')
+    def test_nssdc_status_rejects_non_boolean_success(self, mock_post):
+        response = MagicMock(status_code=200)
+        mock_post.return_value = response
+        for value in (1, "true"):
+            with self.subTest(value=value):
+                response.json.return_value = {"success": value}
+                state, _ = check_nssdc_status()
+                self.assertEqual(state, "down")
+
+    @patch('smile_uvi.requests.post')
+    def test_nssdc_status_rejects_invalid_response_shape(self, mock_post):
+        response = MagicMock(status_code=200)
+        mock_post.return_value = response
+        for payload in (None, [], "invalid", {"success": True, "page": []}):
+            with self.subTest(payload=payload):
+                response.json.return_value = payload
+                state, detail = check_nssdc_status()
+                self.assertEqual(state, "down")
+                self.assertIn("invalid JSON response", detail)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Created: 2026-11-10
+# Updated: 2026-12-20
 # Author: David González López-Tercero <davidglt@dragonit.es>
 # SPDX-FileCopyrightText: 2026 David González López-Tercero <davidglt@dragonit.es>
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -163,7 +164,7 @@ def check_nssdc_status(timeout=TAP_PROBE_TIMEOUT):
             NSSDC_LIST_URL,
             data={
                 "group": "5", "limit": "1", "start": "0",
-                "order": "data_time", "type": "DESC",
+                "order": "data_time", "type": "DESC", "instrument": "UVI",
             },
             timeout=timeout,
             headers=headers,
@@ -175,7 +176,7 @@ def check_nssdc_status(timeout=TAP_PROBE_TIMEOUT):
     if code >= 400:
         if code in (404, 405, 410):
             return "moved", f"HTTP {code} - endpoints changed"
-        if code in (500, 502, 503, 504):
+        if 500 <= code < 600:
             return "down", f"HTTP {code} - server error"
         return "down", f"HTTP {code}"
 
@@ -184,10 +185,15 @@ def check_nssdc_status(timeout=TAP_PROBE_TIMEOUT):
     except ValueError:
         return "down", "HTTP 200 - invalid JSON response"
 
-    if not payload.get("success", False):
+    if not isinstance(payload, dict):
+        return "down", f"HTTP {code} - invalid JSON response: expected an object"
+    if payload.get("success") is not True:
         return "down", f"service error code {payload.get('errorCode')}"
 
-    total = (payload.get("page") or {}).get("total")
+    page = payload.get("page")
+    if page is not None and not isinstance(page, dict):
+        return "down", f"HTTP {code} - invalid JSON response: expected a page object"
+    total = (page or {}).get("total")
     return "ok", f"HTTP 200 - {total} products indexed"
 
 

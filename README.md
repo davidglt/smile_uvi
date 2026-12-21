@@ -1,6 +1,6 @@
 
 
-<!-- Updated: 2026-12-20 -->
+<!-- Updated: 2026-12-21 -->
 # SMILE UVI – Daily Sampler
 
 A desktop GUI tool that downloads daily Ultra-Violet Imager (UVI) quick-look
@@ -8,7 +8,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 1.11.7
+**Version:** 2.0.0
 
 ## Features
 
@@ -174,6 +174,19 @@ data/
     ├── manifest_Nsamples.csv
     └── smile_uvi_YYYYMMDD_Nsamples_Ffps.mp4
 ```
+
+The manifest `manifest_Nsamples.csv` is written atomically after each download
+run, whether or not attitude data is available. It contains one row per
+requested slot, with `slot`, UTC slot boundaries, observation time and
+estimation flag, frame/UVI filenames, UVI begin/end times, UVI item version
+and source agency. Deleting a video in the catalog removes its MP4, sidecar
+JSON and frames folder, but not the manifest: that CSV is shared by every
+video of the same day and sample count.
+
+The MAG axis-calibration cache holds at most 50 entries by default. Set
+`SMILE_UVI_AXIS_CACHE_SIZE` to a non-negative integer to change that limit,
+with `0` disabling the cache; an invalid value falls back to 50 and reports a
+warning on stderr.
 
 Orbit files are fetched from the [ESA SMILE auxiliary orbit archive](https://www.cosmos.esa.int/en/web/smile/orbit-attitude-and-auxiliary-files).
 Continent outlines use [Natural Earth 1:110m land data](https://github.com/martynafford/natural-earth-geojson), released under CC0.

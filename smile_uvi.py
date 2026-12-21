@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Created: 2026-11-10
-# Updated: 2026-12-20
+# Updated: 2026-12-21
 # Author: David González López-Tercero <davidglt@dragonit.es>
 # SPDX-FileCopyrightText: 2026 David González López-Tercero <davidglt@dragonit.es>
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -10,8 +10,10 @@
 import csv
 import io
 import json
+import os
 import shutil
 import sys
+from collections import OrderedDict
 import threading
 import time
 import webbrowser
@@ -43,7 +45,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "1.11.7"
+__version__ = "2.0.0"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -330,7 +332,53 @@ def axis_calibration(image):
     }
 
 
-_AXIS_CACHE = {}
+DEFAULT_AXIS_CACHE_MAXSIZE = 50
+_AXIS_CACHE = OrderedDict()
+_AXIS_CACHE_LOCK = threading.RLock()
+AXIS_CACHE_MAXSIZE = DEFAULT_AXIS_CACHE_MAXSIZE
+
+
+def configure_axis_cache(maxsize=DEFAULT_AXIS_CACHE_MAXSIZE):
+    """Set the maximum MAG axis-calibration cache size and clear old entries."""
+    if maxsize is not None and maxsize < 0:
+        raise ValueError("maxsize must be zero or greater")
+    global AXIS_CACHE_MAXSIZE
+    with _AXIS_CACHE_LOCK:
+        AXIS_CACHE_MAXSIZE = maxsize
+        _AXIS_CACHE.clear()
+
+
+def axis_cache_maxsize_from_env():
+    """Return the cache limit requested by SMILE_UVI_AXIS_CACHE_SIZE."""
+    raw = os.environ.get("SMILE_UVI_AXIS_CACHE_SIZE")
+    if raw is None or not raw.strip():
+        return DEFAULT_AXIS_CACHE_MAXSIZE
+    try:
+        maxsize = int(raw.strip())
+    except ValueError:
+        raise ValueError(
+            f"SMILE_UVI_AXIS_CACHE_SIZE must be an integer, got {raw!r}"
+        ) from None
+    if maxsize < 0:
+        raise ValueError("SMILE_UVI_AXIS_CACHE_SIZE must be zero or greater")
+    return maxsize
+
+
+def apply_axis_cache_env():
+    """Apply SMILE_UVI_AXIS_CACHE_SIZE, falling back to the default."""
+    try:
+        configure_axis_cache(axis_cache_maxsize_from_env())
+    except ValueError as cache_error:
+        print(
+            f"WARNING: {cache_error}; using "
+            f"{DEFAULT_AXIS_CACHE_MAXSIZE} entries.",
+            file=sys.stderr,
+        )
+        configure_axis_cache(DEFAULT_AXIS_CACHE_MAXSIZE)
+    return AXIS_CACHE_MAXSIZE
+
+
+apply_axis_cache_env()
 
 
 def mag_axis_calibration_cached(path):
@@ -340,11 +388,24 @@ def mag_axis_calibration_cached(path):
     except OSError:
         key = (str(path), 0)
 
-    calibration = _AXIS_CACHE.get(key)
-    if calibration is None:
-        with Image.open(path) as image:
-            calibration = axis_calibration(image)
-        _AXIS_CACHE[key] = calibration
+    with _AXIS_CACHE_LOCK:
+        calibration = _AXIS_CACHE.pop(key, None)
+        if calibration is not None:
+            _AXIS_CACHE[key] = calibration
+            return calibration
+
+    with Image.open(path) as image:
+        calibration = axis_calibration(image)
+
+    with _AXIS_CACHE_LOCK:
+        if AXIS_CACHE_MAXSIZE is None:
+            _AXIS_CACHE[key] = calibration
+        elif AXIS_CACHE_MAXSIZE > 0:
+            _AXIS_CACHE[key] = calibration
+            while len(_AXIS_CACHE) > AXIS_CACHE_MAXSIZE:
+                _AXIS_CACHE.popitem(last=False)
+        else:
+            _AXIS_CACHE.clear()
     return calibration
 
 
@@ -435,6 +496,60 @@ class SmileUviData:
     def manifest_path(self, day: date, samples: int) -> Path:
         """Return the manifest CSV path for a day and sample count."""
         return self.day_dir(day) / f"manifest_{samples}samples.csv"
+
+    def write_manifest(self, day: date, samples: int, selected,
+                       frame_times, frame_time_estimated, source_agency):
+        """Write the selected-frame manifest atomically as UTF-8 CSV."""
+        path = self.manifest_path(day, samples)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".part")
+        columns = (
+            "slot",
+            "slot_start_utc",
+            "slot_end_utc",
+            "observation_time_utc",
+            "observation_time_estimated",
+            "frame_filename",
+            "uvi_filename",
+            "uvi_begin_time",
+            "uvi_end_time",
+            "uvi_item_version",
+            "source_agency",
+        )
+        start = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc)
+        slot_seconds = DAY_SECONDS / samples
+
+        try:
+            with temporary.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=columns)
+                writer.writeheader()
+                for slot in range(samples):
+                    slot_start = start + timedelta(seconds=slot * slot_seconds)
+                    slot_end = start + timedelta(seconds=(slot + 1) * slot_seconds)
+                    product = selected.get(slot)
+                    row = {
+                        "slot": slot,
+                        "slot_start_utc": slot_start.isoformat(),
+                        "slot_end_utc": slot_end.isoformat(),
+                        "observation_time_utc": (
+                            frame_times[slot] if slot < len(frame_times) else ""
+                        ),
+                        "observation_time_estimated": (
+                            frame_time_estimated[slot]
+                            if slot < len(frame_time_estimated) else product is None
+                        ),
+                        "frame_filename": f"frame_{slot:06d}.png",
+                        "uvi_filename": product.get("filename", "") if product else "",
+                        "uvi_begin_time": product.get("begin_time", "") if product else "",
+                        "uvi_end_time": product.get("end_time", "") if product else "",
+                        "uvi_item_version": product.get("item_version", "") if product else "",
+                        "source_agency": source_agency,
+                    }
+                    writer.writerow(row)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return path
 
     def video_path(self, day: date, samples: int, fps: int) -> Path:
         """Return the MP4 video path for a day, samples, and fps."""
@@ -2781,6 +2896,15 @@ class SmileUviApp:
                 else:
                     with attitude_meta.open("w", encoding="utf-8") as handle:
                         json.dump(attitude_track, handle)
+
+                self.data.write_manifest(
+                    day,
+                    samples,
+                    selected,
+                    frame_times,
+                    frame_time_estimated,
+                    "CNSA/NSSDC" if source == SOURCE_CNSA else "ESA",
+                )
 
             self.root.after(
                 0,

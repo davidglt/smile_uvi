@@ -1,4 +1,4 @@
-<!-- Updated: 2026-12-21 -->
+<!-- Updated: 2026-12-22 -->
 # Changelog
 
 All notable changes to this project will be documented in this file.
@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stable: the manifest CSV, the frame metadata and the orbit and attitude
   sidecars are written together after every download. Nothing available in
   1.11.x is removed.
+
+### Fixed
+
+- Remove the temporary `manifest_Nsamples.csv.part` file in `finally`, so
+  an interrupted download leaves no orphan `.part` file behind.
 
 ## [1.11.7] - 2026-12-20
 

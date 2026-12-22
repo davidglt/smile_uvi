@@ -1,4 +1,4 @@
-<!-- Updated: 2026-12-20 -->
+<!-- Updated: 2026-12-22 -->
 # Changelog
 
 All notable changes to this project will be documented in this file.
@@ -7,6 +7,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [2.0.0] - 2026-12-21
+
+### Added
+
+- Write `manifest_Nsamples.csv` atomically after every download run,
+  independently of attitude availability, documenting slot timing, selected
+  UVI product metadata and source agency. The manifest is not deleted with a
+  video because it is shared by every video of the same day and sample count.
+
+### Changed
+
+- Bound MAG axis-calibration entries with a 50-entry LRU cache by default,
+  evicting the oldest entries while preserving cache hits. `SMILE_UVI_AXIS_CACHE_SIZE`
+  sets the limit at startup and `configure_axis_cache()` changes it at runtime.
+- Release 2.0.0 states the download output contract documented in the README as
+  stable: the manifest CSV, the frame metadata and the orbit and attitude
+  sidecars are written together after every download. Nothing available in
+  1.11.x is removed.
+
+### Fixed
+
+- Remove the temporary `manifest_Nsamples.csv.part` file in `finally`, so
+  an interrupted download leaves no orphan `.part` file behind.
 
 ## [1.11.7] - 2026-12-20
 
@@ -117,7 +141,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the render loop of `_worker_download` was renamed to `source_img` to
   avoid shadowing the new `source` parameter.
 
-[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v1.11.6...HEAD
+[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/davidglt/smile_uvi/compare/v1.11.7...v2.0.0
+[1.11.7]: https://github.com/davidglt/smile_uvi/compare/v1.11.6...v1.11.7
 [1.11.6]: https://github.com/davidglt/smile_uvi/compare/v1.11.5...v1.11.6
 [1.11.5]: https://github.com/davidglt/smile_uvi/compare/v1.11.4...v1.11.5
 [1.11.4]: https://github.com/davidglt/smile_uvi/compare/v1.11.3...v1.11.4

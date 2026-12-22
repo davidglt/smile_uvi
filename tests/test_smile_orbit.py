@@ -715,6 +715,74 @@ class TestOrbitRendering(unittest.TestCase):
         self.assertFalse(np.array_equal(morning, midday))
 
 
+class TestVideoPlayerOrbitSynchronization(unittest.TestCase):
+    class FakeVideoCapture:
+        def __init__(self):
+            self.pos = 1
+            self.frames = 25
+
+        def get(self, prop):
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                return self.pos
+            if prop == cv2.CAP_PROP_FRAME_COUNT:
+                return self.frames
+            if prop == cv2.CAP_PROP_FPS:
+                return 5.0
+            return 0
+
+        def set(self, prop, value):
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                self.pos = int(value)
+            return True
+
+        def read(self):
+            self.pos += 1
+            return True, np.zeros((8, 8, 3), dtype=np.uint8)
+
+    def test_playback_and_seek_update_the_orbit_frame(self):
+        track = {
+            "date": "2026-12-05",
+            "points": [
+                [0, 100000, 0, 0],
+                [86400, -100000, 0, 0],
+            ],
+        }
+        capture = self.FakeVideoCapture()
+        player = SimpleNamespace(
+            _cap=capture,
+            _playing=True,
+            _after_id=None,
+            _total_frames=25,
+            _updating_seek=False,
+            _set_seek=lambda value: player.seek_values.append(value),
+            update_idletasks=lambda: None,
+            after=lambda delay, callback: 1,
+            stop_playback=lambda: setattr(player, "_playing", False),
+        )
+        player.seek_values = []
+        player._tick = lambda: VideoPlayerWidget._tick(player)
+
+        rendered_positions = []
+
+        def show_frame(_frame, frame_index):
+            rendered_positions.append(
+                position_for_video_frame(track, frame_index, 25)
+            )
+
+        player._show_frame = show_frame
+
+        VideoPlayerWidget._tick(player)
+        playback_position = rendered_positions[-1]
+        self.assertEqual(playback_position, (88000.0, 0.0, 0.0))
+        self.assertEqual(player.seek_values, [2])
+
+        player._updating_seek = False
+        VideoPlayerWidget._on_seek(player, "12")
+        seek_position = rendered_positions[-1]
+        self.assertEqual(seek_position, (0.0, 0.0, 0.0))
+        self.assertIsNot(playback_position, seek_position)
+
+
 class TestVideoOrbitSidecar(unittest.TestCase):
     def test_create_video_copies_orbit_track_into_video_metadata(self):
         class FakeVideoWriter:

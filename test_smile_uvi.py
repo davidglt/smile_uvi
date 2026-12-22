@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Updated: 2026-12-20
+# Updated: 2026-12-21
 """Offline checks for the sampler's plot calibration, timeline and downloads."""
 
+import ast
+import csv
 import io
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -16,9 +19,12 @@ from PIL import Image, ImageDraw
 from urllib3 import HTTPResponse
 from urllib3.connectionpool import HTTPSConnectionPool
 
+import smile_uvi
 from smile_uvi import (
-    SmileUviData, axis_calibration, gridline_columns, make_session, plan_layout,
-    check_nssdc_status, NSSDC_LIST_URL,
+    DEFAULT_AXIS_CACHE_MAXSIZE, NSSDC_LIST_URL, SmileUviData,
+    axis_calibration, apply_axis_cache_env, axis_cache_maxsize_from_env,
+    check_nssdc_status, configure_axis_cache, gridline_columns,
+    mag_axis_calibration_cached, make_session, plan_layout,
 )
 
 
@@ -55,6 +61,61 @@ class TestPlot(unittest.TestCase):
             "width": 1596, "uvi_height": 1596, "mag_height": 798, "height": 2399,
         })
 
+    def test_configure_axis_cache_rejects_negative_limits(self):
+        configure_axis_cache(4)
+        self.addCleanup(configure_axis_cache, DEFAULT_AXIS_CACHE_MAXSIZE)
+        with self.assertRaises(ValueError):
+            configure_axis_cache(-1)
+        self.assertEqual(smile_uvi.AXIS_CACHE_MAXSIZE, 4)
+
+    def test_axis_cache_maxsize_reads_environment(self):
+        key = "SMILE_UVI_AXIS_CACHE_SIZE"
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(axis_cache_maxsize_from_env(), DEFAULT_AXIS_CACHE_MAXSIZE)
+        for raw, expected in (("", 50), ("   ", 50), ("0", 0), ("7", 7)):
+            with self.subTest(raw=raw):
+                with patch.dict("os.environ", {key: raw}):
+                    self.assertEqual(axis_cache_maxsize_from_env(), expected)
+        for raw in ("many", "-3"):
+            with self.subTest(raw=raw):
+                with patch.dict("os.environ", {key: raw}):
+                    with self.assertRaises(ValueError):
+                        axis_cache_maxsize_from_env()
+
+    def test_apply_axis_cache_env_falls_back_on_invalid_value(self):
+        configure_axis_cache(4)
+        self.addCleanup(configure_axis_cache, DEFAULT_AXIS_CACHE_MAXSIZE)
+        with patch.dict("os.environ", {"SMILE_UVI_AXIS_CACHE_SIZE": "-3"}):
+            with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                self.assertEqual(apply_axis_cache_env(), DEFAULT_AXIS_CACHE_MAXSIZE)
+            self.assertIn("SMILE_UVI_AXIS_CACHE_SIZE", stderr.getvalue())
+        with patch.dict("os.environ", {"SMILE_UVI_AXIS_CACHE_SIZE": "3"}):
+            self.assertEqual(apply_axis_cache_env(), 3)
+
+    def test_axis_cache_evicts_lru_and_cache_hits_skip_scanning(self):
+        configure_axis_cache(2)
+        self.addCleanup(configure_axis_cache, DEFAULT_AXIS_CACHE_MAXSIZE)
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for name in ("old.png", "middle.png", "new.png"):
+                path = Path(tmp) / name
+                Image.new("RGB", (20, 10), "white").save(path)
+                paths.append(path)
+
+            with patch("smile_uvi.axis_calibration",
+                       side_effect=lambda _image: {"left": 1}) as scan:
+                mag_axis_calibration_cached(paths[0])
+                mag_axis_calibration_cached(paths[1])
+                mag_axis_calibration_cached(paths[0])
+                mag_axis_calibration_cached(paths[2])
+
+                self.assertEqual(scan.call_count, 3)
+                mag_axis_calibration_cached(paths[0])
+                mag_axis_calibration_cached(paths[2])
+                self.assertEqual(scan.call_count, 3)
+                mag_axis_calibration_cached(paths[1])
+                self.assertEqual(scan.call_count, 4)
+
 
 class TestTimeline(unittest.TestCase):
     def test_overlapping_windows_end_before_the_next_slot(self):
@@ -80,6 +141,80 @@ class TestTimeline(unittest.TestCase):
                     product, begin + first * hour, begin + last * hour
                 ), fraction)
         self.assertIsNone(SmileUviData.mag_cursor_fraction(None, begin, begin + hour))
+
+    def test_manifest_is_written_atomically_with_documented_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = SmileUviData(Path(tmp))
+            day = datetime(2026, 1, 1).date()
+            selected = {
+                0: {
+                    "filename": "uvi.png",
+                    "begin_time": "2026-01-01T00:15:00+00:00",
+                    "end_time": "2026-01-01T00:30:00+00:00",
+                    "item_version": "V01",
+                },
+            }
+            path = data.write_manifest(
+                day,
+                2,
+                selected,
+                ["2026-01-01T00:15:00+00:00", "2026-01-01T12:30:00+00:00"],
+                [False, True],
+                "ESA",
+            )
+
+            self.assertEqual(path, data.manifest_path(day, 2))
+            self.assertFalse(path.with_name(path.name + ".part").exists())
+            with path.open("r", encoding="utf-8", newline="") as handle:
+                reader = csv.DictReader(handle)
+                rows = list(reader)
+
+            self.assertEqual(reader.fieldnames, [
+                "slot", "slot_start_utc", "slot_end_utc",
+                "observation_time_utc", "observation_time_estimated",
+                "frame_filename", "uvi_filename", "uvi_begin_time",
+                "uvi_end_time", "uvi_item_version", "source_agency",
+            ])
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["uvi_filename"], "uvi.png")
+            self.assertEqual(rows[1]["observation_time_estimated"], "True")
+            self.assertEqual(rows[1]["uvi_filename"], "")
+
+    def test_manifest_survives_an_interruption_without_orphan_part(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = SmileUviData(Path(tmp))
+            day = datetime(2026, 1, 1).date()
+            path = data.manifest_path(day, 2)
+            with patch.object(Path, "replace",
+                              side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    data.write_manifest(day, 2, {}, [], [], "ESA")
+            self.assertFalse(path.exists())
+            self.assertFalse(path.with_name(path.name + ".part").exists())
+
+    def test_worker_download_writes_the_manifest_without_attitude_data(self):
+        """The manifest call must not sit inside the attitude-track branch."""
+        with open("smile_uvi.py", "r", encoding="utf-8") as handle:
+            tree = ast.parse(handle.read(), filename="smile_uvi.py")
+        worker = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_worker_download"
+        )
+        calls = [
+            node for node in ast.walk(worker)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "write_manifest"
+        ]
+        self.assertEqual(len(calls), 1)
+        call_line = calls[0].lineno
+        guards = [
+            ast.unparse(node.test)
+            for node in ast.walk(worker)
+            if isinstance(node, ast.If)
+            and node.lineno <= call_line <= node.end_lineno
+        ]
+        self.assertEqual(guards, [], "write_manifest must run unconditionally")
 
 
 class TestDownload(unittest.TestCase):

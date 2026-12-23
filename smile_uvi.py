@@ -2061,6 +2061,12 @@ class OrbitGlobeWidget(ttk.Frame):
         self._track = track
         self._uvi_frame = None
         self._frame_index = 0
+        frame_times = (track or {}).get("frame_times") or []
+        if frame_times:
+            # The video is not playing yet, so the written timestamps are
+            # the only known frame count; without this the panel would
+            # redraw with a stale or zero count.
+            self._frame_count = len(frame_times)
         self._redraw()
 
     def set_frame(self, uvi_frame, frame_index, frame_count):

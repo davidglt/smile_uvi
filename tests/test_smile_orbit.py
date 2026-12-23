@@ -12,7 +12,12 @@ from PIL import Image, ImageDraw
 from cdflib import cdfepoch, cdfwrite
 from scipy.spatial.transform import Rotation
 
-from smile_uvi import SmileUviData, VideoPlayerWidget, SOURCE_CNSA
+from smile_uvi import (
+    OrbitGlobeWidget,
+    SmileUviData,
+    VideoPlayerWidget,
+    SOURCE_CNSA,
+)
 from smile_camera import _look_at, camera_pixels_to_earth, fit_fixed_camera
 from smile_orbit import (
     _camera_basis,
@@ -385,7 +390,7 @@ class TestSatelliteOverlay(unittest.TestCase):
         self.assertEqual(left, ["X GSE: no data"])
         self.assertEqual(right, ["ATT X: no data"])
 
-    def test_estimated_slot_time_is_marked_and_status_count_is_validated(self):
+    def test_estimated_slot_time_is_marked_and_status_count_mismatch_degrades(self):
         track = {
             "date": "2026-12-18", "frame_times": ["2026-12-18T01:00:00Z"],
             "frame_time_estimated": [True],
@@ -393,9 +398,35 @@ class TestSatelliteOverlay(unittest.TestCase):
         self.assertEqual(
             satellite_overlay_lines(track, 0, 1, {"utc"}), (["~01:00:00 UTC"], [])
         )
+        # The player may report a frame count that differs from the number
+        # of stored statuses; the overlay keeps using the stored ones.
+        self.assertEqual(
+            satellite_overlay_lines(track, 0, 7, {"utc"}), (["~01:00:00 UTC"], [])
+        )
         track["frame_time_estimated"] = []
-        with self.assertRaisesRegex(ValueError, "timestamp-status count"):
-            satellite_overlay_lines(track, 0, 1)
+        self.assertEqual(
+            satellite_overlay_lines(track, 0, 1, {"utc"}), (["01:00:00 UTC"], [])
+        )
+
+    def test_written_timestamps_stay_authoritative_when_the_count_differs(self):
+        track = {
+            "date": "2026-12-18",
+            "frame_times": [
+                "2026-12-18T00:00:00Z",
+                "2026-12-18T12:00:00Z",
+                "2026-12-18T23:00:00Z",
+            ],
+            "points": [[0, 100000, 0, 0], [86400, -100000, 0, 0]],
+        }
+        self.assertEqual(
+            video_frame_time(track, 1, 5),
+            datetime(2026, 12, 18, 12, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            video_frame_time(track, 9, 0),
+            datetime(2026, 12, 18, 23, tzinfo=timezone.utc),
+        )
+        self.assertIsNotNone(position_for_video_frame(track, 1, 0))
 
 
 class TestFixedCameraEstimate(unittest.TestCase):
@@ -781,6 +812,46 @@ class TestVideoPlayerOrbitSynchronization(unittest.TestCase):
         seek_position = rendered_positions[-1]
         self.assertEqual(seek_position, (0.0, 0.0, 0.0))
         self.assertIsNot(playback_position, seek_position)
+
+    def test_selecting_a_video_before_the_first_frame_keeps_the_view_usable(self):
+        track = {
+            "date": "2026-12-01",
+            "frame_times": [
+                "2026-12-01T00:00:16Z",
+                "2026-12-01T01:00:16Z",
+                "2026-12-01T02:00:16Z",
+            ],
+            "frame_time_estimated": [False, False, True],
+            "points": [[0, 100000, 0, 0], [86400, -100000, 0, 0]],
+        }
+        globe = SimpleNamespace(
+            _track=None,
+            _uvi_frame=None,
+            _frame_index=0,
+            _frame_count=0,
+        )
+        rendered = []
+
+        def redraw():
+            rendered.append(
+                render_orbit_scene(
+                    globe._uvi_frame,
+                    globe._track,
+                    globe._frame_index,
+                    globe._frame_count,
+                    (200, 200),
+                )
+            )
+
+        globe._redraw = redraw
+        OrbitGlobeWidget.set_orbit(globe, track)
+        self.assertEqual(globe._frame_count, 3)
+        self.assertEqual(len(rendered), 1)
+        self.assertEqual(rendered[0].size, (200, 200))
+
+        OrbitGlobeWidget.set_orbit(globe, None)
+        self.assertIsNone(globe._track)
+        self.assertEqual(len(rendered), 2)
 
 
 class TestVideoOrbitSidecar(unittest.TestCase):

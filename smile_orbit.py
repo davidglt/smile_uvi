@@ -312,11 +312,15 @@ def parse_attitude_cdf(path: Path, day: date, source_agency="ESA") -> dict:
 
 
 def video_frame_time(track: dict, frame_index: int, frame_count: int):
+    """Return the UTC instant of a video frame.
+
+    The timestamps written beside the video are authoritative: the frame
+    count reported by the player can differ from how many timestamps were
+    stored, and the orbit view must keep working instead of failing.
+    """
     frame_times = track.get("frame_times")
     if frame_times:
-        if len(frame_times) != frame_count:
-            raise ValueError("Video timestamp count does not match its frames.")
-        index = min(max(0, frame_index), frame_count - 1)
+        index = min(max(0, int(frame_index)), len(frame_times) - 1)
         return _utc_datetime(frame_times[index])
     if not track.get("date"):
         return None
@@ -329,7 +333,7 @@ def video_frame_time(track: dict, frame_index: int, frame_count: int):
 
 def _video_frame_seconds(track, frame_index, frame_count):
     timestamp = video_frame_time(track, frame_index, frame_count)
-    if timestamp is not None:
+    if timestamp is not None and track.get("date"):
         start = _utc_datetime(track["date"])
         return (timestamp - start).total_seconds()
     fraction = min(1.0, max(0.0, frame_index / max(frame_count - 1, 1)))
@@ -913,10 +917,8 @@ def satellite_overlay_lines(
     if timestamp is not None:
         estimated = not track.get("frame_times")
         flags = track.get("frame_time_estimated")
-        if flags is not None:
-            if len(flags) != frame_count:
-                raise ValueError("Video timestamp-status count does not match its frames.")
-            index = min(max(0, frame_index), frame_count - 1)
+        if flags:
+            index = min(max(0, int(frame_index)), len(flags) - 1)
             estimated = bool(flags[index])
         prefix = "~" if estimated else ""
         values["utc"] = prefix + timestamp.strftime("%H:%M:%S UTC")

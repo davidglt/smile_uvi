@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Remove the temporary `manifest_Nsamples.csv.part` file in `finally`, so
   an interrupted download leaves no orphan `.part` file behind.
+- Query MAG products in the ESA quick-look view `smile.v_ql_data_file_latest`.
+  The previous view, `smile.v_data_file_latest`, only carries auxiliary (GSS)
+  rows, so every run reported "0 MAG products" and rendered frames showed
+  "No MAG data" even on days with published MAG quick-look plots.
 
 ## [1.11.7] - 2026-12-20
 

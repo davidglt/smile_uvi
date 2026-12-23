@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Created: 2026-11-10
-# Updated: 2026-12-21
+# Updated: 2026-12-22
 # Author: David González López-Tercero <davidglt@dragonit.es>
 # SPDX-FileCopyrightText: 2026 David González López-Tercero <davidglt@dragonit.es>
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -39,7 +39,10 @@ from smile_sampling import DAY_SECONDS, parse_timestamp, select_samples
 
 BASE_URL = "https://emds.esac.esa.int/service"
 TABLE = "smile.v_ql_data_file_latest"
-MAG_TABLE = "smile.v_data_file_latest"
+# MAG quick-look plots live in the same quick-look view as UVI. The
+# v_data_file_latest view only carries auxiliary (GSS) rows, so querying it
+# for MAG always returned nothing.
+MAG_TABLE = "smile.v_ql_data_file_latest"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_RECORDS = 100000
 FRAME_GAP = 5

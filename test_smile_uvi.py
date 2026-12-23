@@ -21,7 +21,7 @@ from urllib3.connectionpool import HTTPSConnectionPool
 
 import smile_uvi
 from smile_uvi import (
-    DEFAULT_AXIS_CACHE_MAXSIZE, NSSDC_LIST_URL, SmileUviData,
+    DEFAULT_AXIS_CACHE_MAXSIZE, FRAME_GAP, NSSDC_LIST_URL, SmileUviData,
     axis_calibration, apply_axis_cache_env, axis_cache_maxsize_from_env,
     check_nssdc_status, configure_axis_cache, gridline_columns,
     mag_axis_calibration_cached, make_session, plan_layout,
@@ -429,3 +429,60 @@ class TestNssdcStatus(unittest.TestCase):
                 state, detail = check_nssdc_status()
                 self.assertEqual(state, "down")
                 self.assertIn("invalid JSON response", detail)
+
+class TestRenderedMagBand(unittest.TestCase):
+    """The MAG quick-look plot must reach the rendered frame, not just the query."""
+
+    def test_mag_plot_is_drawn_inside_the_frame_band(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "uvi.png"
+            Image.new("RGB", (64, 64), "navy").save(source)
+            mag_plot = root / "mag.png"
+            plot = Image.new("RGB", (200, 100), "white")
+            ImageDraw.Draw(plot).line((0, 50, 200, 50), fill=(0, 128, 255), width=3)
+            plot.save(mag_plot)
+
+            layout = plan_layout([(64, 64)], (200, 100))
+            data = SmileUviData(root)
+            begin = datetime(2026, 12, 1, tzinfo=timezone.utc)
+            daily = {
+                "filename": "SMILE_MAG_QL_24H_20261201_V02.png",
+                "begin_time": begin.isoformat(),
+                "end_time": (begin + timedelta(days=1)).isoformat(),
+            }
+
+            def band_pixels(destination):
+                with Image.open(destination) as frame:
+                    self.assertEqual(
+                        frame.size, (layout["width"], layout["height"])
+                    )
+                    band = frame.crop((0, layout["uvi_height"] + FRAME_GAP,
+                                      layout["width"], layout["height"]))
+                    return band.tobytes()
+
+            def blue_pixels(data):
+                return [
+                    index for index in range(0, len(data), 3)
+                    if data[index + 2] > 150 and data[index] < 120
+                ]
+
+            drawn = root / "frame_drawn.png"
+            data.render_frame(
+                source, drawn, begin, begin + timedelta(hours=1),
+                {"filename": "uvi.png"}, layout,
+                mag_products=[daily], mag_product=daily,
+                mag_image=mag_plot, cursor_fraction=0.5,
+            )
+            self.assertTrue(drawn.is_file())
+            self.assertEqual(list(root.glob("*.part")), [])
+            self.assertGreater(len(blue_pixels(band_pixels(drawn))), 0)
+
+            empty = root / "frame_empty.png"
+            data.render_frame(
+                source, empty, begin, begin + timedelta(hours=1),
+                {"filename": "uvi.png"}, layout,
+                mag_products=[daily], mag_product=daily,
+                mag_image=None, cursor_fraction=0.5,
+            )
+            self.assertEqual(len(blue_pixels(band_pixels(empty))), 0)

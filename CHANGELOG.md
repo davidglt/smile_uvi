@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-23
+
+### Added
+
+- Regression tests for the two paths the 2.0.0 fixes left unproven:
+  loading a video now runs to the end and shows frame 0, and the MAG
+  quick-look plot is actually drawn inside the rendered frame band.
+
 ## [2.0.0] - 2026-12-21
 
 ### Added
@@ -153,6 +161,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   avoid shadowing the new `source` parameter.
 
 [Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.0...HEAD
+[2.0.1]: https://github.com/davidglt/smile_uvi/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/davidglt/smile_uvi/compare/v1.11.7...v2.0.0
 [1.11.7]: https://github.com/davidglt/smile_uvi/compare/v1.11.6...v1.11.7
 [1.11.6]: https://github.com/davidglt/smile_uvi/compare/v1.11.5...v1.11.6

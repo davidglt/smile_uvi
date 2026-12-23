@@ -929,3 +929,97 @@ class TestVideoOrbitSidecar(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestVideoPlayerLoadSequence(unittest.TestCase):
+    """The orbit notification must not abort loading the first frame."""
+
+    class FakeCapture:
+        def __init__(self, frames=5):
+            self.frames = frames
+            self.pos = 0
+
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            if prop == cv2.CAP_PROP_FRAME_COUNT:
+                return self.frames
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                return self.pos
+            return 0
+
+        def set(self, prop, value):
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                self.pos = int(value)
+            return True
+
+        def read(self):
+            return True, np.zeros((10, 12, 3), dtype=np.uint8)
+
+        def release(self):
+            return None
+
+    def test_load_video_reaches_the_first_frame_after_the_orbit_notify(self):
+        with TemporaryDirectory() as tmp:
+            video = Path(tmp) / "clip.mp4"
+            video.write_bytes(b"placeholder file")
+            (Path(tmp) / "clip.json").write_text(json.dumps({
+                "split": 6,
+                "date": "2026-12-01",
+                "frame_times": [
+                    "2026-12-01T00:00:16Z", "2026-12-01T01:00:16Z",
+                    "2026-12-01T02:00:16Z", "2026-12-01T03:00:16Z",
+                ],
+                "frame_time_estimated": [False, False, False, False],
+                "orbit": {"points": [[0, 100000, 0, 0], [86400, -100000, 0, 0]]},
+            }), encoding="utf-8")
+            events = []
+            globe = SimpleNamespace(
+                _track=None, _uvi_frame=None, _frame_index=0,
+                _frame_count=0,
+            )
+
+            def redraw():
+                render_orbit_scene(
+                    globe._uvi_frame, globe._track, globe._frame_index,
+                    globe._frame_count, (160, 160),
+                )
+                events.append(("render", globe._frame_count))
+
+            globe._redraw = redraw
+            player = SimpleNamespace(
+                _cap=None, _video_path=None, _total_frames=0,
+                _split=0, _orbit_track=None, _frame_index=0,
+                on_orbit_loaded=lambda track: (
+                    events.append(("orbit", len(track["frame_times"]))),
+                    OrbitGlobeWidget.set_orbit(globe, track),
+                ),
+                seek_bar=SimpleNamespace(
+                    config=lambda **kwargs: events.append(("scale", kwargs)),
+                ),
+                stop=lambda: None,
+                _set_seek=lambda value: events.append(("seek", value)),
+                _show_frame=lambda frame, index=None: events.append(
+                    ("frame", index)
+                ),
+            )
+            player._load_frame_split = lambda path: VideoPlayerWidget._load_frame_split(
+                player, path
+            )
+            player._read_first_frame = lambda: VideoPlayerWidget._read_first_frame(player)
+
+            # The player reports one frame more than stored
+            # timestamps, which is the mismatch that used to abort.
+            with patch("smile_uvi.cv2.VideoCapture", return_value=self.FakeCapture()):
+                VideoPlayerWidget.load_video(player, video)
+
+            self.assertEqual(player._total_frames, 5)
+            self.assertEqual(
+                [name for name, _ in events],
+                ["orbit", "render", "scale", "seek", "frame"],
+            )
+            self.assertEqual(events[0][1], 4)
+            self.assertEqual(events[1][1], 4)
+            self.assertEqual(events[2][1], {"from_": 0, "to": 4})
+            self.assertEqual(events[3][1], 0)
+            self.assertEqual(events[4][1], 0)

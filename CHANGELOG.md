@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Remove the temporary `manifest_Nsamples.csv.part` file in `finally`, so
   an interrupted download leaves no orphan `.part` file behind.
+- Keep the orbit view usable when the player reports a frame count that
+  differs from the number of stored video timestamps. The stored timestamps
+  are authoritative, so selecting a video no longer aborts loading before the
+  first frame is shown and the view no longer fails on every later redraw.
+- Seed the orbit panel's frame count from the stored timestamps when a video
+  is selected, so the first redraw before playback starts shows the current
+  satellite position instead of an empty panel.
 
 ## [1.11.7] - 2026-12-20
 

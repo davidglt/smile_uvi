@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Created: 2026-11-10
-# Updated: 2026-12-21
+# Updated: 2026-12-22
 # Author: David González López-Tercero <davidglt@dragonit.es>
 # SPDX-FileCopyrightText: 2026 David González López-Tercero <davidglt@dragonit.es>
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -2058,6 +2058,12 @@ class OrbitGlobeWidget(ttk.Frame):
         self._track = track
         self._uvi_frame = None
         self._frame_index = 0
+        frame_times = (track or {}).get("frame_times") or []
+        if frame_times:
+            # The video is not playing yet, so the written timestamps are
+            # the only known frame count; without this the panel would
+            # redraw with a stale or zero count.
+            self._frame_count = len(frame_times)
         self._redraw()
 
     def set_frame(self, uvi_frame, frame_index, frame_count):

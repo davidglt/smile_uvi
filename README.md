@@ -1,6 +1,6 @@
 
 
-<!-- Updated: 2026-12-21 -->
+<!-- Updated: 2026-12-22 -->
 # SMILE UVI – Daily Sampler
 
 A desktop GUI tool that downloads daily Ultra-Violet Imager (UVI) quick-look
@@ -154,6 +154,9 @@ Run **Download** and **Create Video** again to add measured attitude and attempt
 the multi-frame camera fit. Existing videos without these data retain the polar
 approximation. Missing orbit/attitude coverage is shown as unavailable, never as
 the last measured value.
+The orbit view takes its frame reference from those stored timestamps, so it
+keeps working even when the player reports a different number of frames for the
+video.
 Without those timestamps, the player estimates the time from sampling-slot
 centres. Astropy uses its bundled IERS tables without automatic downloads;
 Earth-orientation precision depends on their coverage.

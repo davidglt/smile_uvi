@@ -264,6 +264,70 @@ class TestDownload(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()), [])
 
 
+class TestMagQuickLookQuery(unittest.TestCase):
+    # Rows as returned by the ESA quick-look view for 2026-12-01.
+    MAG_CSV = (
+        "filepath,filename,begin_time,end_time,"
+        "processing_level_name,item_version,filesize\n"
+        "/smile/smileps/SMILE/quicklook/2026/12,"
+        "SMILE_MAG_QL_24H_20261201_V02.png,2026-12-01T00:00:00.0,"
+        "2026-12-02T00:00:00.0,QL,V02,232195\n"
+        "/smile/smileps/SMILE/quicklook/2026/12,"
+        "SMILE_MAG_QL_02H_20261201T0000-20261201T0200_V02.png,"
+        "2026-12-01T00:00:00.0,2026-12-01T02:00:00.0,QL,V02,375303\n"
+    )
+
+    def test_mag_query_reads_the_view_that_holds_mag_products(self):
+        session = MagicMock()
+        session.get.return_value = MagicMock(text=self.MAG_CSV)
+        data = SmileUviData(Path("."))
+
+        products = data.query_mag_products(
+            session,
+            datetime(2026, 12, 1, tzinfo=timezone.utc),
+            datetime(2026, 12, 2, tzinfo=timezone.utc),
+        )
+
+        query = session.get.call_args.kwargs["params"]["QUERY"]
+        self.assertIn("FROM smile.v_ql_data_file_latest", query)
+        self.assertNotIn("FROM smile.v_data_file_latest", query)
+        self.assertEqual(smile_uvi.MAG_TABLE, "smile.v_ql_data_file_latest")
+        session.get.return_value.raise_for_status.assert_called_once()
+        self.assertEqual(
+            [product["filename"] for product in products],
+            [
+                "SMILE_MAG_QL_24H_20261201_V02.png",
+                "SMILE_MAG_QL_02H_20261201T0000-20261201T0200_V02.png",
+            ],
+        )
+
+    def test_quick_look_products_cover_every_slot_of_the_day(self):
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        hour = timedelta(hours=1)
+        reader = csv.DictReader(io.StringIO(self.MAG_CSV))
+        products = list(reader)
+        data = SmileUviData(Path("."))
+
+        by_slot = data.select_mag_products(products, start, 24)
+        self.assertEqual(sorted(by_slot), list(range(24)))
+        self.assertEqual(len(by_slot[0]), 2)
+        self.assertEqual(len(by_slot[2]), 1)
+
+        daily = data.pick_mag_daily_product(products)
+        self.assertEqual(
+            daily["filename"], "SMILE_MAG_QL_24H_20261201_V02.png"
+        )
+        self.assertAlmostEqual(
+            data.mag_cursor_fraction(daily, start, start + hour), 1 / 48
+        )
+        self.assertAlmostEqual(
+            data.mag_cursor_fraction(
+                daily, start + 23 * hour, start + 24 * hour
+            ),
+            47 / 48,
+        )
+
+
 class TestNssdcStatus(unittest.TestCase):
     @patch('smile_uvi.requests.post')
     def test_nssdc_status_ok(self, mock_post):

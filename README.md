@@ -258,10 +258,10 @@ pipeline. Experimental projection requires explicit opt-in.
 ## MAG (magnetometer) band
 
 When frames are rendered, the app also queries MAG products overlapping the
-selected day (ESA TAP `smile.v_data_file_latest`, or the NSSDC quick-look
-API when the CNSA source is selected). Only **one MAG image is downloaded
-per day**: the full-day quick-look, i.e. the product with the widest
-coverage window (e.g. `SMILE_MAG_QL_24H_YYYYMMDD_V01.png`), chosen by
+selected day (ESA TAP quick-look view `smile.v_ql_data_file_latest`, or the
+NSSDC quick-look API when the CNSA source is selected). Only **one MAG image
+is downloaded per day**: the full-day quick-look, i.e. the product with the
+widest coverage window (e.g. `SMILE_MAG_QL_24H_YYYYMMDD_V01.png`), chosen by
 `pick_mag_daily_product()`.
 
 The frame layout is computed by `plan_layout()` from the **real aspect ratios**

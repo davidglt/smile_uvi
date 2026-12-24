@@ -1,4 +1,4 @@
-# Updated: 2026-12-21
+# Updated: 2026-12-24
 """Tests that worker threads receive plain values and never access tk.Variable."""
 
 import ast
@@ -191,7 +191,7 @@ class TestVersionBump(unittest.TestCase):
     """Check the current application version."""
 
     def test_version(self):
-        self.assertEqual(smile_uvi.__version__, "2.0.1")
+        self.assertEqual(smile_uvi.__version__, "2.0.2")
 
 
 if __name__ == "__main__":

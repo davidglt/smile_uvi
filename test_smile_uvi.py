@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Updated: 2026-12-21
+# Updated: 2026-12-24
 """Offline checks for the sampler's plot calibration, timeline and downloads."""
 
 import ast
@@ -486,3 +486,121 @@ class TestRenderedMagBand(unittest.TestCase):
                 mag_image=None, cursor_fraction=0.5,
             )
             self.assertEqual(len(blue_pixels(band_pixels(empty))), 0)
+
+
+class TestInterruptedWrites(unittest.TestCase):
+    """A KeyboardInterrupt between the write and the rename must leave no
+    ``.part`` file behind."""
+
+    @staticmethod
+    def _fake_writer():
+        class FakeVideoWriter:
+            def __init__(self, path, _codec, _fps, _size):
+                self.path = Path(path)
+
+            def isOpened(self):
+                return True
+
+            def write(self, _frame):
+                pass
+
+            def release(self):
+                self.path.write_bytes(b"video")
+
+        return FakeVideoWriter
+
+    @staticmethod
+    def _fail_on_rename(match, observed):
+        """Raise on the rename of a path whose name ends with ``match``."""
+        real_replace = Path.replace
+
+        def _rename(path, target):
+            if path.name.endswith(match):
+                observed.append(path.is_file())
+                raise KeyboardInterrupt
+            return real_replace(path, target)
+
+        return _rename
+
+    def test_render_frame_leaves_no_part_file_when_interrupted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "uvi.png"
+            Image.new("RGB", (32, 32), "navy").save(source)
+            layout = plan_layout([(32, 32)], (200, 100))
+            begin = datetime(2026, 12, 1, tzinfo=timezone.utc)
+            destination = root / "frame.png"
+            observed = []
+
+            with patch.object(Path, "replace", autospec=True,
+                              side_effect=self._fail_on_rename(
+                                  ".part", observed)):
+                with self.assertRaises(KeyboardInterrupt):
+                    SmileUviData(root).render_frame(
+                        source, destination, begin,
+                        begin + timedelta(hours=1),
+                        {"filename": "uvi.png"}, layout,
+                    )
+
+            self.assertEqual(
+                observed, [True], "the .part file existed at the rename"
+            )
+            self.assertFalse(destination.exists())
+            self.assertEqual(list(root.glob("*.part")), [])
+
+    def test_create_video_leaves_no_part_file_when_interrupted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frames_dir = root / "frames_1samples"
+            frames_dir.mkdir()
+            Image.new("RGB", (4, 4), "navy").save(
+                frames_dir / "frame_000000.png"
+            )
+            video = root / "smile_uvi_20261205_1samples_1fps.mp4"
+            observed = []
+
+            with patch("smile_uvi.cv2.VideoWriter", self._fake_writer()), \
+                    patch.object(Path, "replace", autospec=True,
+                                 side_effect=self._fail_on_rename(
+                                     ".part.mp4", observed)):
+                with self.assertRaises(KeyboardInterrupt):
+                    SmileUviData(root).create_video(frames_dir, video, 1, 1)
+
+            self.assertEqual(
+                observed, [True], "the .part.mp4 file existed at the rename"
+            )
+            self.assertFalse(video.exists())
+            self.assertFalse(video.with_suffix(".json").exists())
+            self.assertEqual(list(root.glob("*.part.mp4")), [])
+            self.assertEqual(list(root.glob("*.part")), [])
+
+    def test_create_video_leaves_no_sidecar_part_when_interrupted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frames_dir = root / "frames_1samples"
+            frames_dir.mkdir()
+            Image.new("RGB", (4, 4), "navy").save(
+                frames_dir / "frame_000000.png"
+            )
+            (frames_dir / "frame_meta.json").write_text(
+                '{"split": 1, "date": "2026-12-05",'
+                ' "frame_times": ["2026-12-05T00:00:10+00:00"],'
+                ' "frame_time_estimated": [false]}',
+                encoding="utf-8",
+            )
+            video = root / "smile_uvi_20261205_1samples_1fps.mp4"
+            observed = []
+
+            with patch("smile_uvi.cv2.VideoWriter", self._fake_writer()), \
+                    patch.object(Path, "replace", autospec=True,
+                                 side_effect=self._fail_on_rename(
+                                     ".json.part", observed)):
+                with self.assertRaises(KeyboardInterrupt):
+                    SmileUviData(root).create_video(frames_dir, video, 1, 1)
+
+            self.assertEqual(
+                observed, [True], "the sidecar .part existed at the rename"
+            )
+            self.assertEqual(video.read_bytes(), b"video")
+            self.assertFalse(video.with_suffix(".json").exists())
+            self.assertEqual(list(root.glob("*.part")), [])

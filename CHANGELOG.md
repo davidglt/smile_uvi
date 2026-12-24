@@ -182,6 +182,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the render loop of `_worker_download` was renamed to `source_img` to
   avoid shadowing the new `source` parameter.
 
+## [1.10] - 2026-12-07
+
+Reconstructed entry: `__version__` was set to `1.10` in commit `eb9d3b4`
+(2026-12-07), replacing `1.1`, and superseded by `1.11.1` in commit `099b6d9`
+(2026-12-19). No `v1.10` tag exists in this repository, so the comparison
+link below uses commit hashes.
+
+### Added
+
+- Magnetometer (MAG) products: the new `smile_mag_day.py` module lists the
+  daily SMILE MAG products of the ESA EMDS service (table
+  `smile.v_data_file_latest`) for a UTC date and downloads the selected file.
+- A second data source, the CNSA / NSSDC quick-look mirror (`NSSDC_BASE_URL`,
+  `NSSDC_LIST_URL`, `NSSDC_IMAGE_URL`, `NSSDC_PAGE_LIMIT`), selectable in the
+  top bar through `SOURCE_ESA` / `SOURCE_CNSA`, `SOURCE_LABELS` and
+  `DEFAULT_SOURCE`.
+- Per-source status lights: `check_tap_status`, `check_nssdc_status` and the
+  `SourceStatusWidget` widget, driven by the TAP probe constants
+  (`TAP_PROBE_PATHS`, `TAP_PROBE_QUERY`, `TAP_PROBE_TIMEOUT`, `TAP_LINK_URL`)
+  and the `MODE_MANUAL` / `MODE_60S` auto-check modes.
+- MAG band layout in the main window: `MAG_TABLE`, `FRAME_GAP`,
+  `MAG_AXIS_SPINE_FRACTION`, `MAG_AXIS_HOURS_PER_TICK`, `axis_calibration`,
+  `mag_axis_calibration_cached`, `gridline_columns`, `draw_fitted_text` and
+  `plan_layout`.
+- `README.md` gains the sections "MAG (magnetometer) band", "Data sources and
+  status lights" and "NSSDC quick-look API".
+- `requirements.txt` and `.python-version` are tracked.
+
+### Changed
+
+- `__version__` goes from `1.1` to `1.10`.
+
 [Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.2...HEAD
 [2.0.3]: https://github.com/davidglt/smile_uvi/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/davidglt/smile_uvi/compare/v2.0.1...v2.0.2
@@ -194,3 +226,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [1.11.3]: https://github.com/davidglt/smile_uvi/compare/v1.11.2...v1.11.3
 [1.11.2]: https://github.com/davidglt/smile_uvi/compare/v1.11.1...v1.11.2
 [1.11.1]: https://github.com/dragonit-es/smile_uvi/compare/v1.11...v1.11.1
+[1.10]: https://github.com/davidglt/smile_uvi/compare/4c08f6396bb5c56f08d5276605eeee8b5b5b4f36...eb9d3b4f555e48ca67a4d046437df5990b6997ea

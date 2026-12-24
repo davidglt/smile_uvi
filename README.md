@@ -1,6 +1,6 @@
 
 
-<!-- Updated: 2026-12-22 -->
+<!-- Updated: 2026-12-24 -->
 # SMILE UVI – Daily Sampler
 
 A desktop GUI tool that downloads daily Ultra-Violet Imager (UVI) quick-look
@@ -8,7 +8,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 2.0.1
+**Version:** 2.0.2
 
 ## Features
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Created: 2026-11-10
-# Updated: 2026-12-22
+# Updated: 2026-12-24
 # Author: David González López-Tercero <davidglt@dragonit.es>
 # SPDX-FileCopyrightText: 2026 David González López-Tercero <davidglt@dragonit.es>
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -48,7 +48,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "2.0.1"
+__version__ = "2.0.2"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")

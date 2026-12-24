@@ -214,16 +214,16 @@ link below uses commit hashes.
 
 - `__version__` goes from `1.1` to `1.10`.
 
-[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.2...HEAD
+[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.3...HEAD
 [2.0.3]: https://github.com/davidglt/smile_uvi/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/davidglt/smile_uvi/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/davidglt/smile_uvi/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/davidglt/smile_uvi/compare/v1.11.7...v2.0.0
-[1.11.7]: https://github.com/davidglt/smile_uvi/compare/v1.11.6...v1.11.7
-[1.11.6]: https://github.com/davidglt/smile_uvi/compare/v1.11.5...v1.11.6
-[1.11.5]: https://github.com/davidglt/smile_uvi/compare/v1.11.4...v1.11.5
-[1.11.4]: https://github.com/davidglt/smile_uvi/compare/v1.11.3...v1.11.4
-[1.11.3]: https://github.com/davidglt/smile_uvi/compare/v1.11.2...v1.11.3
-[1.11.2]: https://github.com/davidglt/smile_uvi/compare/v1.11.1...v1.11.2
-[1.11.1]: https://github.com/dragonit-es/smile_uvi/compare/v1.11...v1.11.1
+[1.11.7]: https://github.com/davidglt/smile_uvi/compare/2779d979202e050d0d6561560c064ce819d4564a...v1.11.7
+[1.11.6]: https://github.com/davidglt/smile_uvi/compare/ac70ba9a1e22cd96f9857e54ee056bb68683b9ac...2779d979202e050d0d6561560c064ce819d4564a
+[1.11.5]: https://github.com/davidglt/smile_uvi/compare/00bd9ebd0ed0eafbf26c0afb013afe730aca98b5...ac70ba9a1e22cd96f9857e54ee056bb68683b9ac
+[1.11.4]: https://github.com/davidglt/smile_uvi/compare/1a3fe3c48e77b744953ce8e0cd8597b832a7d5d7...00bd9ebd0ed0eafbf26c0afb013afe730aca98b5
+[1.11.3]: https://github.com/davidglt/smile_uvi/compare/db34a495e5ece08210056ea8dca643046545b832...1a3fe3c48e77b744953ce8e0cd8597b832a7d5d7
+[1.11.2]: https://github.com/davidglt/smile_uvi/compare/099b6d9a754cc4d73155fe358789ef6f97d858ab...db34a495e5ece08210056ea8dca643046545b832
+[1.11.1]: https://github.com/davidglt/smile_uvi/compare/eb9d3b4f555e48ca67a4d046437df5990b6997ea...099b6d9a754cc4d73155fe358789ef6f97d858ab
 [1.10]: https://github.com/davidglt/smile_uvi/compare/4c08f6396bb5c56f08d5276605eeee8b5b5b4f36...eb9d3b4f555e48ca67a4d046437df5990b6997ea

@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 .env
 .env.*
+.pytest_tmp/
 
 # Keep the data directory marker, not downloaded/generated media.
 /data/*

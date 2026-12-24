@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.3] - 2026-12-24
+
+### Added
+
+- `CONTRIBUTING.md` with the setup, test commands, branch prefixes, commit
+  types, the pull request checklist and the release process. `README.md` now
+  links the changelog, the scientific note and the contributing guide, and its
+  architecture table lists all four application modules.
+
+### Fixed
+
+- `README.md` cloned a repository name that does not exist (`smile-uvi`); it
+  now points at `davidglt/smile_uvi`.
+
 ## [2.0.2] - 2026-12-24
 
 ### Added
@@ -168,7 +182,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the render loop of `_worker_download` was renamed to `source_img` to
   avoid shadowing the new `source` parameter.
 
-[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.2...HEAD
+[2.0.3]: https://github.com/davidglt/smile_uvi/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/davidglt/smile_uvi/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/davidglt/smile_uvi/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/davidglt/smile_uvi/compare/v1.11.7...v2.0.0

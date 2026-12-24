@@ -8,7 +8,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 2.0.2
+**Version:** 2.0.3
 
 ## Features
 
@@ -97,8 +97,8 @@ inspection.
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/davidglt/smile-uvi.git
-cd smile-uvi
+git clone https://github.com/davidglt/smile_uvi.git
+cd smile_uvi
 ```
 
 ### 2. Create and activate a virtual environment
@@ -351,11 +351,23 @@ is synthesised from `quick_type` (2 h for `02H`, 24 h for `24H`).
 
 | Module | Role |
 |---|---|
-| `smile_uvi.py` | GUI (tkinter), HTTP session, download, render, video, player |
+| `smile_uvi.py` | GUI (tkinter), HTTP session, query, download, render, video, player |
 | `smile_sampling.py` | Timestamp parsing and per-slot sample selection |
+| `smile_orbit.py` | Orbit track, globe scene rendering and the orbit sidecar format |
+| `smile_camera.py` | Illustrative detector: aurora ellipse fit and camera alignment estimate |
 
 Video encoding and playback are handled entirely by **OpenCV**; no external
-codec binary (e.g. ffmpeg) is required at runtime.
+codec binary (e.g. ffmpeg) is required at runtime. Tests live in
+`test_smile_uvi.py`, `test_smile_sampling.py`, `tests/test_smile_orbit.py`
+and `tests/test_worker_args.py`.
+
+## Documentation
+
+- [Changelog](CHANGELOG.md) - version history in Keep a Changelog format.
+- [Scientific status and reproducibility](docs/scientific-method.md) -
+  terminology, assumptions, rejection criteria and what still needs validation.
+- [Contributing guide](CONTRIBUTING.md) - setup, test commands, branches,
+  commit types, the pull request checklist and the release process.
 
 ## License
 

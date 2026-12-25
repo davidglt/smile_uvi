@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Updated: 2026-12-24
+# Updated: 2026-12-25
 """Offline checks for the sampler's plot calibration, timeline and downloads."""
 
 import ast
@@ -325,6 +325,142 @@ class TestMagQuickLookQuery(unittest.TestCase):
                 daily, start + 23 * hour, start + 24 * hour
             ),
             47 / 48,
+        )
+
+
+class TestMagDailyProductTieBreak(unittest.TestCase):
+    # Two products can share a span; the winner must not depend on the
+    # order in which the server returned the rows.
+
+    def product(self, filename, begin, end, version):
+        return {
+            "filepath": "/smile/smileps/SMILE/quicklook/2026/12",
+            "filename": filename,
+            "begin_time": begin,
+            "end_time": end,
+            "processing_level_name": "QL",
+            "item_version": version,
+            "filesize": 1,
+        }
+
+    def assert_picked(self, products, filename):
+        """The same winner whichever order the response used."""
+        for order in (products, list(reversed(products))):
+            with self.subTest(first=order[0]["filename"]):
+                picked = SmileUviData(Path(".")).pick_mag_daily_product(order)
+                self.assertEqual(picked["filename"], filename)
+
+    def test_equal_span_prefers_the_highest_version(self):
+        self.assert_picked(
+            [
+                self.product(
+                    "SMILE_MAG_QL_24H_20261201_V02.png",
+                    "2026-12-01T00:00:00.0",
+                    "2026-12-02T00:00:00.0",
+                    "V02",
+                ),
+                self.product(
+                    "SMILE_MAG_QL_24H_20261201_V03.png",
+                    "2026-12-01T00:00:00.0",
+                    "2026-12-02T00:00:00.0",
+                    "V03",
+                ),
+            ],
+            "SMILE_MAG_QL_24H_20261201_V03.png",
+        )
+
+    def test_version_numbers_beat_text_order(self):
+        self.assert_picked(
+            [
+                self.product(
+                    "SMILE_MAG_QL_24H_20261201_V10.png",
+                    "2026-12-01T00:00:00.0",
+                    "2026-12-02T00:00:00.0",
+                    "V10",
+                ),
+                self.product(
+                    "SMILE_MAG_QL_24H_20261201_V09.png",
+                    "2026-12-01T00:00:00.0",
+                    "2026-12-02T00:00:00.0",
+                    "V09",
+                ),
+            ],
+            "SMILE_MAG_QL_24H_20261201_V10.png",
+        )
+
+    def test_equal_span_and_version_prefer_the_latest_window(self):
+        self.assert_picked(
+            [
+                self.product(
+                    "SMILE_MAG_QL_24H_20261201_V02.png",
+                    "2026-12-01T00:00:00.0",
+                    "2026-12-02T00:00:00.0",
+                    "V02",
+                ),
+                self.product(
+                    "SMILE_MAG_QL_24H_20261202_V02.png",
+                    "2026-12-02T00:00:00.0",
+                    "2026-12-03T00:00:00.0",
+                    "V02",
+                ),
+            ],
+            "SMILE_MAG_QL_24H_20261202_V02.png",
+        )
+
+    def test_equal_window_and_version_fall_back_to_filename(self):
+        self.assert_picked(
+            [
+                self.product(
+                    "SMILE_MAG_QL_24H_20261201_A_V02.png",
+                    "2026-12-01T00:00:00.0",
+                    "2026-12-02T00:00:00.0",
+                    "V02",
+                ),
+                self.product(
+                    "SMILE_MAG_QL_24H_20261201_B_V02.png",
+                    "2026-12-01T00:00:00.0",
+                    "2026-12-02T00:00:00.0",
+                    "V02",
+                ),
+            ],
+            "SMILE_MAG_QL_24H_20261201_B_V02.png",
+        )
+
+    def test_missing_version_ranks_below_a_known_one(self):
+        self.assert_picked(
+            [
+                self.product(
+                    "SMILE_MAG_QL_24H_20261201_ZZ.png",
+                    "2026-12-01T00:00:00.0",
+                    "2026-12-02T00:00:00.0",
+                    "",
+                ),
+                self.product(
+                    "SMILE_MAG_QL_24H_20261201_V01.png",
+                    "2026-12-01T00:00:00.0",
+                    "2026-12-02T00:00:00.0",
+                    "V01",
+                ),
+            ],
+            "SMILE_MAG_QL_24H_20261201_V01.png",
+        )
+
+    def test_empty_window_is_skipped_as_before(self):
+        broken = self.product(
+            "SMILE_MAG_QL_24H_20261201_V09.png",
+            "2026-12-02T00:00:00.0",
+            "2026-12-01T00:00:00.0",
+            "V09",
+        )
+        good = self.product(
+            "SMILE_MAG_QL_24H_20261201_V02.png",
+            "2026-12-01T00:00:00.0",
+            "2026-12-02T00:00:00.0",
+            "V02",
+        )
+        self.assert_picked([broken, good], "SMILE_MAG_QL_24H_20261201_V02.png")
+        self.assertIsNone(
+            SmileUviData(Path(".")).pick_mag_daily_product([broken])
         )
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Created: 2026-11-10
-# Updated: 2026-12-24
+# Updated: 2026-12-25
 # Author: David González López-Tercero <davidglt@dragonit.es>
 # SPDX-FileCopyrightText: 2026 David González López-Tercero <davidglt@dragonit.es>
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -48,7 +48,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "2.0.3"
+__version__ = "2.0.4"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -853,14 +853,33 @@ class SmileUviData:
         return selected
 
     @staticmethod
-    def pick_mag_daily_product(mag_products):
+    def product_version(product):
+        """Numeric item version of a product; an unknown version is lowest.
+
+        ``item_version`` arrives as text such as ``V02``, so the first run
+        of digits is compared numerically: ``V10`` ranks above ``V09``,
+        which a plain text comparison would get wrong.
+        """
+        digits = ""
+        for char in str(product.get("item_version", "")).strip():
+            if char.isdigit():
+                digits += char
+            elif digits:
+                break
+        return int(digits) if digits else -1
+
+    def pick_mag_daily_product(self, mag_products):
         """Return the MAG product with the widest window (full-day plot).
 
         This is the only MAG image downloaded for the video: one 24 h
         quick-look per day, with a cursor advancing over it.
+
+        Equal spans are broken deterministically: highest version, then
+        the latest window start, then the filename. Without that the
+        choice depends on the order the server happened to return.
         """
         best = None
-        best_span = 0.0
+        best_rank = None
 
         for product in mag_products:
             try:
@@ -869,8 +888,16 @@ class SmileUviData:
             except (ValueError, KeyError):
                 continue
             span = (end - begin).total_seconds()
-            if span > best_span:
-                best, best_span = product, span
+            if span <= 0:
+                continue
+            rank = (
+                span,
+                self.product_version(product),
+                begin.timestamp(),
+                product.get("filename", ""),
+            )
+            if best_rank is None or rank > best_rank:
+                best, best_rank = product, rank
 
         return best
 

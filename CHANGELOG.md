@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.5] - 2026-12-25
+
+### Fixed
+
+- Clicking the check box of a row in the video catalog no longer clears the
+  selection and no longer flickers: `_on_tree_click` returns `"break"` so the
+  Treeview class binding never changes the selection, instead of calling
+  `selection_remove` on whatever row the user had selected.
+
 ## [2.0.4] - 2026-12-25
 
 ### Fixed
@@ -224,7 +233,8 @@ link below uses commit hashes.
 
 - `__version__` goes from `1.1` to `1.10`.
 
-[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.4...HEAD
+[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.5...HEAD
+[2.0.5]: https://github.com/davidglt/smile_uvi/compare/v2.0.4...v2.0.5
 [2.0.4]: https://github.com/davidglt/smile_uvi/compare/v2.0.3...v2.0.4
 [2.0.3]: https://github.com/davidglt/smile_uvi/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/davidglt/smile_uvi/compare/v2.0.1...v2.0.2

@@ -48,7 +48,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "2.0.4"
+__version__ = "2.0.5"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -2308,15 +2308,20 @@ class ControlPanel(ttk.Frame):
         self.app.player.toggle_play()
 
     def _on_tree_click(self, event):
-        """Toggle the checkbox when the check column is clicked."""
+        """Toggle the checkbox when the check column is clicked.
+
+        Returning ``"break"`` stops the Treeview class binding for the same
+        click, so the selection is never touched: the row the user had
+        selected stays selected, nothing flickers, and the virtual
+        ``<<TreeviewSelect>>`` event that would load another video never
+        fires. A click on any other column keeps the normal behaviour.
+        """
         col = self.tree.identify_column(event.x)
         if col != "#1":
             return
         row = self.tree.identify_row(event.y)
         if not row:
             return
-        # Deselect to avoid triggering _on_catalog_select
-        self.tree.selection_remove(row)
         item = self.tree.item(row)
         values = list(item["values"])
         path_str = str(item["tags"][0]) if item["tags"] else None
@@ -2329,6 +2334,7 @@ class ControlPanel(ttk.Frame):
             if path_str:
                 self._marked.add(path_str)
         self.tree.item(row, values=values)
+        return "break"
 
     def _frames_dir_for(self, video_path: Path) -> Path:
         """Return the frames_Nsamples folder next to *video_path*."""

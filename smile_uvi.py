@@ -48,7 +48,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "2.0.6"
+__version__ = "2.1.0"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -1975,89 +1975,16 @@ class OrbitGlobeWidget(ttk.Frame):
             self, text="Experimental projection (unvalidated)",
             variable=self._experimental_projection, command=self._redraw,
         ).pack(fill=tk.X, pady=(0, 4))
-        note_frame = ttk.Frame(self)
-        note_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
         self.geolocation_intro = ttk.Label(
-            note_frame,
-            text="Aurora is approximate, not geolocated. No fitted camera loaded.",
+            self,
+            text="Aurora is approximate, not geolocated. "
+            "No fitted camera loaded.",
             wraplength=320,
             justify=tk.LEFT,
         )
-        self.geolocation_intro.pack(fill=tk.X)
-        self._note_font = tkfont.nametofont("TkDefaultFont").copy()
-        self._note_font.configure(weight="bold")
-        note_body = ttk.Frame(note_frame)
-        note_body.pack(fill=tk.X)
-        self.geolocation_note = tk.Text(
-            note_body, height=7, width=1, wrap=tk.WORD,
-            font="TkDefaultFont", borderwidth=0, highlightthickness=0,
-            background=ttk.Style().lookup("TFrame", "background"),
+        self.geolocation_intro.pack(
+            side=tk.BOTTOM, fill=tk.X, pady=(4, 0)
         )
-        self.geolocation_note.tag_configure("missing", font=self._note_font)
-        self.geolocation_note.insert(tk.END, "Missing for calibrated geolocation:\n")
-        self.geolocation_note.insert(tk.END, (
-            "UVI pixel-to-ray/distortion calibration, PNG geometry, calibrated "
-            "camera-to-spacecraft alignment, verified attitude conventions, "
-            "and an auroral emission-height model.\n\n"
-        ), "missing")
-        self.geolocation_note.insert(tk.END, (
-            "Assumptions: the camera is rigidly fixed to the satellite and shares "
-            "its position; the Earth is spherical (6371 km radius); a circular "
-            "oval is centred on the geographic north "
-            "pole at about 70 deg N and 110 km altitude; optics use a pinhole "
-            "model with square pixels and no distortion. These are hypotheses, "
-            "not measured camera calibration or a perfect physical auroral oval.\n\n"
-            "Scientific status: experimental projection is OFF by default and "
-            "requires explicit activation above. This is a visualization tool, "
-            "not a scientifically validated geolocation or radiometry pipeline.\n\n"
-            "Use of data: orbit positions and UTC orient the Earth. Measured GSE "
-            "quaternions and image ellipses from at least 6 frames jointly estimate "
-            "one fixed camera alignment, focal length and optical centre. Both "
-            "quaternion rotation directions are tested because the convention "
-            "is not independently verified. Accepted fits project only detected "
-            "auroral emission along camera rays onto the assumed emission shell, "
-            "instead of placing each image oval arbitrarily around the pole.\n\n"
-            "Fit limits: median ellipse-scaled radial residual proxy <=5 px "
-            "and 90th percentile <=12 px "
-            "in 512-pixel normalized images, positive camera depth and a "
-            "locally non-degenerate fit. These engineering thresholds are not "
-            "statistically calibrated. Residuals indicate agreement with these "
-            "assumptions, NOT geographic accuracy. Missing coverage, an "
-            "ambiguous fit or incompatible ovals retain the illustrative polar "
-            "band and are reported above.\n\n"
-            "Image ellipse eccentricity = sqrt(1 - (b/a)^2), a >= b: 0 is circular and values "
-            "near 1 are elongated. This is the observed IMAGE ellipse, not "
-            "the physical aurora's eccentricity or a unique camera inclination.\n\n"
-            "Earth-limb filtering: a separately fitted image-space disk circle "
-            "and an inside/outside brightness step identify the apparent limb. "
-            "A narrow 12-pixel boundary band identifies connected bright "
-            "limb/reflection arcs. They are removed only where a conservative "
-            "ellipse-distance proxy exceeds 20 pixels (512-pixel normalized "
-            "images). Close or overlapping limb/aurora segments are preserved, "
-            "as are uncertain disk fits. This heuristic is not a calibrated "
-            "separation of auroral emission from reflected light.\n\n"
-            "Telemetry: latitude/longitude refer to the sub-satellite point, "
-            "NOT the aurora. Latitude is geocentric on the spherical Earth; "
-            "longitude is Earth-fixed and east-positive. Altitude is range "
-            "minus 6371 km, not WGS84 height. Orbit positions are linearly "
-            "interpolated; ATT X/Y/Z are interpolated component angles, not "
-            "camera roll/pitch/yaw. Quaternions use shortest-path SLERP. UTC "
-            "uses the catalogue product start time, not a verified exposure "
-            "midpoint; '~' denotes an estimated sampling-slot centre. Image "
-            "normalization preserves aspect ratio. No uncertainty bounds or "
-            "radiometric calibration are provided.\n\n"
-            "This combines available measurements to seek a more physically "
-            "consistent representation, but does not establish true geolocation. "
-            "The missing calibrated data listed in bold remain necessary "
-            "to validate a real model."
-        ))
-        self.geolocation_note.configure(state=tk.DISABLED)
-        note_scroll = ttk.Scrollbar(
-            note_body, orient=tk.VERTICAL, command=self.geolocation_note.yview
-        )
-        self.geolocation_note.configure(yscrollcommand=note_scroll.set)
-        note_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.geolocation_note.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         parameter_controls = ttk.Frame(self)
         parameter_controls.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
         self._visible_parameters = {}
@@ -2429,6 +2356,10 @@ class SmileUviApp:
             top_bar, text="About",
             command=self._show_about,
         ).pack(side=tk.RIGHT, padx=8, pady=4)
+        ttk.Button(
+            top_bar, text="Help",
+            command=self._show_help,
+        ).pack(side=tk.RIGHT, padx=8, pady=4)
 
         self.var_source = tk.StringVar(value=DEFAULT_SOURCE)
         self.esa_status = SourceStatusWidget(
@@ -2554,6 +2485,124 @@ class SmileUviApp:
             dlg, text="Close",
             command=dlg.destroy,
         ).pack(pady=(0, 12))
+
+    def _show_help(self):
+        """Show basic usage and the full scientific note."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Help - SMILE UVI")
+        dlg.geometry("560x640")
+        dlg.resizable(True, True)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        ttk.Label(
+            dlg, text="How to use SMILE UVI",
+            font=("Segoe UI", 13, "bold"),
+        ).pack(pady=(16, 4))
+        usage = (
+            "1. Pick a data source with the two status lights on the "
+            "top bar; click a light to probe or open the source.\n"
+            "2. In the right panel set the date (YYYY-MM-DD), the "
+            "number of frames, the video FPS and the filename "
+            "prefix.\n"
+            "3. Press Download to fetch the daily frames, then "
+            "Create Video to build the MP4 and its orbit sidecar.\n"
+            "4. Click a video in the catalog to play it; the Earth "
+            "and the orbit stay synchronised with the frames. Use "
+            "Follow satellite and the overlay checkboxes to change "
+            "the orbit view.\n"
+            "5. Refresh reloads the catalog; Delete removes the "
+            "checked videos with their metadata and frames.\n\n"
+            "Limitations, assumptions and calculations (full note):"
+        )
+        usage_note = tk.Text(
+            dlg, height=10, width=1, wrap=tk.WORD,
+            borderwidth=0, highlightthickness=0,
+            background=ttk.Style().lookup("TFrame", "background"),
+        )
+        usage_note.insert(tk.END, usage)
+        usage_note.configure(state=tk.DISABLED)
+        usage_note.pack(fill=tk.X, padx=20, pady=(0, 8))
+
+        help_note_frame = ttk.Frame(dlg)
+        help_note_frame.pack(fill=tk.BOTH, expand=True, padx=20)
+        note_font = tkfont.nametofont("TkDefaultFont").copy()
+        note_font.configure(weight="bold")
+        note = tk.Text(
+            help_note_frame, height=14, width=1, wrap=tk.WORD,
+            font="TkDefaultFont", borderwidth=0, highlightthickness=0,
+            background=ttk.Style().lookup("TFrame", "background"),
+        )
+        note.tag_configure("missing", font=note_font)
+        note.insert(tk.END, "Missing for calibrated geolocation:\n")
+        note.insert(tk.END, (
+            "UVI pixel-to-ray/distortion calibration, PNG geometry, calibrated "
+            "camera-to-spacecraft alignment, verified attitude conventions, "
+            "and an auroral emission-height model.\n\n"
+        ), "missing")
+        note.insert(tk.END, (
+            "Assumptions: the camera is rigidly fixed to the satellite and shares "
+            "its position; the Earth is spherical (6371 km radius); a circular "
+            "oval is centred on the geographic north "
+            "pole at about 70 deg N and 110 km altitude; optics use a pinhole "
+            "model with square pixels and no distortion. These are hypotheses, "
+            "not measured camera calibration or a perfect physical auroral oval.\n\n"
+            "Scientific status: experimental projection is OFF by default and "
+            "requires explicit activation above. This is a visualization tool, "
+            "not a scientifically validated geolocation or radiometry pipeline.\n\n"
+            "Use of data: orbit positions and UTC orient the Earth. Measured GSE "
+            "quaternions and image ellipses from at least 6 frames jointly estimate "
+            "one fixed camera alignment, focal length and optical centre. Both "
+            "quaternion rotation directions are tested because the convention "
+            "is not independently verified. Accepted fits project only detected "
+            "auroral emission along camera rays onto the assumed emission shell, "
+            "instead of placing each image oval arbitrarily around the pole.\n\n"
+            "Fit limits: median ellipse-scaled radial residual proxy <=5 px "
+            "and 90th percentile <=12 px "
+            "in 512-pixel normalized images, positive camera depth and a "
+            "locally non-degenerate fit. These engineering thresholds are not "
+            "statistically calibrated. Residuals indicate agreement with these "
+            "assumptions, NOT geographic accuracy. Missing coverage, an "
+            "ambiguous fit or incompatible ovals retain the illustrative polar "
+            "band and are reported above.\n\n"
+            "Image ellipse eccentricity = sqrt(1 - (b/a)^2), a >= b: 0 is circular and values "
+            "near 1 are elongated. This is the observed IMAGE ellipse, not "
+            "the physical aurora's eccentricity or a unique camera inclination.\n\n"
+            "Earth-limb filtering: a separately fitted image-space disk circle "
+            "and an inside/outside brightness step identify the apparent limb. "
+            "A narrow 12-pixel boundary band identifies connected bright "
+            "limb/reflection arcs. They are removed only where a conservative "
+            "ellipse-distance proxy exceeds 20 pixels (512-pixel normalized "
+            "images). Close or overlapping limb/aurora segments are preserved, "
+            "as are uncertain disk fits. This heuristic is not a calibrated "
+            "separation of auroral emission from reflected light.\n\n"
+            "Telemetry: latitude/longitude refer to the sub-satellite point, "
+            "NOT the aurora. Latitude is geocentric on the spherical Earth; "
+            "longitude is Earth-fixed and east-positive. Altitude is range "
+            "minus 6371 km, not WGS84 height. Orbit positions are linearly "
+            "interpolated; ATT X/Y/Z are interpolated component angles, not "
+            "camera roll/pitch/yaw. Quaternions use shortest-path SLERP. UTC "
+            "uses the catalogue product start time, not a verified exposure "
+            "midpoint; '~' denotes an estimated sampling-slot centre. Image "
+            "normalization preserves aspect ratio. No uncertainty bounds or "
+            "radiometric calibration are provided.\n\n"
+            "This combines available measurements to seek a more physically "
+            "consistent representation, but does not establish true geolocation. "
+            "The missing calibrated data listed in bold remain necessary "
+            "to validate a real model."
+        ))
+        note.configure(state=tk.DISABLED)
+        help_scroll = ttk.Scrollbar(
+            help_note_frame, orient=tk.VERTICAL, command=note.yview
+        )
+        note.configure(yscrollcommand=help_scroll.set)
+        help_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        note.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        ttk.Button(
+            dlg, text="Close",
+            command=dlg.destroy,
+        ).pack(pady=12)
 
     def _check_all_sources(self):
         """Probe both archives so the two status lights stay current."""

@@ -542,6 +542,78 @@ class TestCatalogCheckColumnClick(unittest.TestCase):
         self.assertEqual(stub.tree.removed, [])
 
 
+class TestHelpDialog(unittest.TestCase):
+    """Issue #31: the Help dialog carries the note; the panel does not."""
+
+    def _tree(self):
+        with open("smile_uvi.py", "r", encoding="utf-8") as handle:
+            return ast.parse(handle.read(), filename="smile_uvi.py")
+
+    def _class(self, tree, name):
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == name:
+                return node
+        self.fail("class not found: " + name)
+
+    def test_app_defines_show_help(self):
+        cls = self._class(self._tree(), "SmileUviApp")
+        methods = {n.name for n in cls.body
+                   if isinstance(n, ast.FunctionDef)}
+        self.assertIn("_show_about", methods)
+        self.assertIn("_show_help", methods)
+
+    def test_top_bar_creates_a_help_button(self):
+        tree = self._tree()
+        found = False
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = getattr(func, "attr", getattr(func, "id", ""))
+            if name != "Button":
+                continue
+            for kw in node.keywords:
+                if (kw.arg == "text" and isinstance(kw.value, ast.Constant)
+                        and kw.value.value == "Help"):
+                    found = True
+        self.assertTrue(found, "no ttk.Button(text='Help') found")
+
+    def test_orbit_widget_builds_no_note_but_keeps_intro(self):
+        cls = self._class(self._tree(), "OrbitGlobeWidget")
+        assigned = set()
+        for node in ast.walk(cls):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Attribute):
+                        assigned.add(tgt.attr)
+        self.assertIn("geolocation_intro", assigned)
+        self.assertNotIn("geolocation_note", assigned)
+        for node in ast.walk(cls):
+            if (isinstance(node, ast.Attribute)
+                    and node.attr == "geolocation_note"):
+                self.fail("geolocation_note at line %d"
+                          % node.lineno)
+
+    def test_help_dialog_keeps_the_full_note_text(self):
+        cls = self._class(self._tree(), "SmileUviApp")
+        texts = []
+        for node in cls.body:
+            if (isinstance(node, ast.FunctionDef)
+                    and node.name == "_show_help"):
+                for sub in ast.walk(node):
+                    if (isinstance(sub, ast.Constant)
+                            and isinstance(sub.value, str)):
+                        texts.append(sub.value)
+        joined = "\n".join(texts)
+        self.assertTrue(joined, "_show_help has no text")
+        for anchor in (
+            "Missing for calibrated geolocation:",
+            "Fit limits:",
+            "Telemetry: latitude/longitude refer",
+            "Image ellipse eccentricity",
+        ):
+            self.assertIn(anchor, joined)
+
 class TestNoTelemetryApi(unittest.TestCase):
     """The dead compatibility no-op is gone and nothing calls it."""
 

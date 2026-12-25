@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-25
+
+### Added
+
+- The **Help** button, next to **About** in the top bar, opens a dialog
+  with the basic usage steps and the full scientific note (limitations,
+  assumptions, calculations, telemetry meanings, fit limits). The note no
+  longer sits inside the right panel: the Earth and the satellite orbit
+  keep the space the note used to occupy. Issue #31.
+
 ## [2.0.6] - 2026-12-25
 
 ### Removed

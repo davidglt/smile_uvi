@@ -21,7 +21,8 @@ from urllib3.connectionpool import HTTPSConnectionPool
 
 import smile_uvi
 from smile_uvi import (
-    DEFAULT_AXIS_CACHE_MAXSIZE, FRAME_GAP, NSSDC_LIST_URL, SmileUviData,
+    DEFAULT_AXIS_CACHE_MAXSIZE, FRAME_GAP, NSSDC_LIST_URL, ControlPanel,
+    SmileUviData,
     axis_calibration, apply_axis_cache_env, axis_cache_maxsize_from_env,
     check_nssdc_status, configure_axis_cache, gridline_columns,
     mag_axis_calibration_cached, make_session, plan_layout,
@@ -462,6 +463,83 @@ class TestMagDailyProductTieBreak(unittest.TestCase):
         self.assertIsNone(
             SmileUviData(Path(".")).pick_mag_daily_product([broken])
         )
+
+
+class TestCatalogCheckColumnClick(unittest.TestCase):
+    """A click on the check column must not disturb the tree selection."""
+
+    class StubTree:
+        def __init__(self, column, row, values, tags):
+            self.column = column
+            self.row = row
+            self.values = list(values)
+            self.tags = tuple(tags)
+            self.removed = []
+            self.written = []
+
+        def identify_column(self, x):
+            return self.column
+
+        def identify_row(self, y):
+            return self.row
+
+        def item(self, row, values=None):
+            if values is None:
+                return {"values": list(self.values), "tags": self.tags}
+            self.values = list(values)
+            self.written.append((row, list(values)))
+
+        def selection_remove(self, row):
+            self.removed.append(row)
+
+    class StubEvent:
+        def __init__(self, x, y):
+            self.x = x
+            self.y = y
+
+    def panel(self, column="#1", row="row1", values=None,
+              tags=("/data/video_20261201.mp4",)):
+        stub = ControlPanel.__new__(ControlPanel)
+        stub.tree = self.StubTree(
+            column, row,
+            values or ("\u2610", "20261201", "48", "5"),
+            tags,
+        )
+        stub._marked = set()
+        return stub
+
+    def test_check_column_click_never_removes_the_selection(self):
+        stub = self.panel()
+        ControlPanel._on_tree_click(stub, self.StubEvent(12, 24))
+        self.assertEqual(stub.tree.removed, [])
+
+    def test_check_column_click_breaks_the_button_binding(self):
+        stub = self.panel()
+        result = ControlPanel._on_tree_click(stub, self.StubEvent(12, 24))
+        self.assertEqual(result, "break")
+
+    def test_check_column_click_toggles_the_mark_and_the_box(self):
+        stub = self.panel()
+        ControlPanel._on_tree_click(stub, self.StubEvent(12, 24))
+        self.assertEqual(stub._marked, {"/data/video_20261201.mp4"})
+        self.assertEqual(stub.tree.values[0], "\u2611")
+        ControlPanel._on_tree_click(stub, self.StubEvent(12, 24))
+        self.assertEqual(stub._marked, set())
+        self.assertEqual(stub.tree.values[0], "\u2610")
+
+    def test_other_column_click_keeps_the_default_behaviour(self):
+        stub = self.panel(column="#2")
+        result = ControlPanel._on_tree_click(stub, self.StubEvent(120, 24))
+        self.assertIsNone(result)
+        self.assertEqual(stub.tree.removed, [])
+        self.assertEqual(stub.tree.written, [])
+        self.assertEqual(stub._marked, set())
+
+    def test_click_on_empty_space_does_nothing(self):
+        stub = self.panel(row="")
+        result = ControlPanel._on_tree_click(stub, self.StubEvent(12, 400))
+        self.assertIsNone(result)
+        self.assertEqual(stub.tree.removed, [])
 
 
 class TestNssdcStatus(unittest.TestCase):

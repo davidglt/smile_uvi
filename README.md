@@ -8,7 +8,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 2.0.4
+**Version:** 2.0.5
 
 ## Features
 
@@ -146,6 +146,12 @@ python smile_uvi.py
    seeking, and frame skips.
 6. The **Video Catalog** lists all previously generated MP4s.
    Check boxes and click **Delete** to remove them.
+
+Manual check of the catalog checkbox: select a row in the **Video Catalog** so
+its video loads in the player, then click the empty box at the start of a
+different row. The box toggles, the previously selected row stays selected and
+highlighted with no flicker, and the player keeps playing the video it already
+loaded. Clicking any other column of a row still loads that row's video.
 
 Videos created before orbit support have no orbit metadata. Run **Download**
 and **Create Video** again for that day to add its orbit track.

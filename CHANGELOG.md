@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.6] - 2026-12-25
+
+### Removed
+
+- `ControlPanel.set_telemetry()`, the no-op kept for backward
+  compatibility, is gone. It had no call site anywhere in the project and no
+  test exercised it; `set_status()` is unchanged. Issue #11.
+
 ## [2.0.5] - 2026-12-25
 
 ### Fixed
@@ -233,7 +241,8 @@ link below uses commit hashes.
 
 - `__version__` goes from `1.1` to `1.10`.
 
-[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.5...HEAD
+[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.6...HEAD
+[2.0.6]: https://github.com/davidglt/smile_uvi/compare/v2.0.5...v2.0.6
 [2.0.5]: https://github.com/davidglt/smile_uvi/compare/v2.0.4...v2.0.5
 [2.0.4]: https://github.com/davidglt/smile_uvi/compare/v2.0.3...v2.0.4
 [2.0.3]: https://github.com/davidglt/smile_uvi/compare/v2.0.2...v2.0.3

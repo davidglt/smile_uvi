@@ -48,7 +48,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "2.0.5"
+__version__ = "2.0.6"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -2271,10 +2271,6 @@ class ControlPanel(ttk.Frame):
     def set_status(self, text: str):
         """Update the status label text."""
         self.var_status.set(text)
-
-    def set_telemetry(self, rows: list):
-        """No-op kept for backward compatibility."""
-        pass
 
     def refresh_catalog(self):
         """Scan the data directory for generated MP4 videos."""

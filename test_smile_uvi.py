@@ -542,6 +542,26 @@ class TestCatalogCheckColumnClick(unittest.TestCase):
         self.assertEqual(stub.tree.removed, [])
 
 
+class TestNoTelemetryApi(unittest.TestCase):
+    """The dead compatibility no-op is gone and nothing calls it."""
+
+    def test_control_panel_has_no_set_telemetry(self):
+        self.assertFalse(hasattr(ControlPanel, "set_telemetry"))
+
+    def test_source_defines_and_calls_nothing_named_set_telemetry(self):
+        with open("smile_uvi.py", "r", encoding="utf-8") as handle:
+            tree = ast.parse(handle.read(), filename="smile_uvi.py")
+        found = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "set_telemetry":
+                found.append(("def", node.lineno))
+            elif isinstance(node, ast.Attribute) and node.attr == "set_telemetry":
+                found.append(("attribute", node.lineno))
+            elif isinstance(node, ast.Name) and node.id == "set_telemetry":
+                found.append(("name", node.lineno))
+        self.assertEqual(found, [])
+
+
 class TestNssdcStatus(unittest.TestCase):
     @patch('smile_uvi.requests.post')
     def test_nssdc_status_ok(self, mock_post):

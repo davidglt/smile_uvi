@@ -1,6 +1,6 @@
 
 
-<!-- Updated: 2026-12-24 -->
+<!-- Updated: 2026-12-25 -->
 # SMILE UVI – Daily Sampler
 
 A desktop GUI tool that downloads daily Ultra-Violet Imager (UVI) quick-look
@@ -8,7 +8,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 2.0.3
+**Version:** 2.0.4
 
 ## Features
 
@@ -262,7 +262,9 @@ selected day (ESA TAP quick-look view `smile.v_ql_data_file_latest`, or the
 NSSDC quick-look API when the CNSA source is selected). Only **one MAG image
 is downloaded per day**: the full-day quick-look, i.e. the product with the
 widest coverage window (e.g. `SMILE_MAG_QL_24H_YYYYMMDD_V01.png`), chosen by
-`pick_mag_daily_product()`.
+`pick_mag_daily_product()`. Products covering an equal span are ordered
+deterministically: highest `item_version`, then latest `begin_time`, then
+filename.
 
 The frame layout is computed by `plan_layout()` from the **real aspect ratios**
 of the downloaded images (UVI quick-look is 512×512, the MAG 24 h plot is

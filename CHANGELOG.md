@@ -1,4 +1,4 @@
-<!-- Updated: 2026-12-24 -->
+<!-- Updated: 2026-12-25 -->
 # Changelog
 
 All notable changes to this project will be documented in this file.
@@ -7,6 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [2.0.4] - 2026-12-25
+
+### Fixed
+
+- `pick_mag_daily_product()` no longer returns the first MAG product of an
+  equal span. Ties are broken by the highest `item_version` compared
+  numerically (so `V10` ranks above `V09`), then the latest `begin_time`,
+  then the filename, so the choice no longer depends on the order of the
+  TAP response. An empty or reversed window is still skipped.
 
 ## [2.0.3] - 2026-12-24
 
@@ -214,7 +224,8 @@ link below uses commit hashes.
 
 - `__version__` goes from `1.1` to `1.10`.
 
-[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.3...HEAD
+[Unreleased]: https://github.com/davidglt/smile_uvi/compare/v2.0.4...HEAD
+[2.0.4]: https://github.com/davidglt/smile_uvi/compare/v2.0.3...v2.0.4
 [2.0.3]: https://github.com/davidglt/smile_uvi/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/davidglt/smile_uvi/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/davidglt/smile_uvi/compare/v2.0.0...v2.0.1

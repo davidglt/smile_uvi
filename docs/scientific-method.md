@@ -95,6 +95,20 @@ levels must support at least 100 directions and 40% of those visible.
 Only detected local-contrast emission is shown. Display colour and intensity
 are illustrative, not radiometrically calibrated auroral brightness.
 
+## Quick-look caption as an independent check
+
+The quick-look PNGs print an observation UTC, an exposure, an image size,
+a `Max Counts` peak and the spacecraft position in J2000. The app reads
+this caption with OCR at Download time and caches it per day in
+`caption.json`. The printed J2000 triple is an independent source: on the
+twenty frames of 2026-12-01 it equals the NSSDC `MEAS-ORBIT` CDF
+`POSITION_J2000` within 0.1 km in 20/20 frames, and the sub-satellite
+point derived from the printed columns agrees with the app's GSE-to-ITRS
+chain within 0.002 to 0.0205 degrees (mean 0.0144 degrees, 29 samples).
+The bulb reports agreement between two independent products; it is not an
+accuracy certification of either one. The printed exposure moves the
+aurora display window; that is display scaling, not radiometry.
+
 ## Experimental fixed-camera model
 
 The model assumes:

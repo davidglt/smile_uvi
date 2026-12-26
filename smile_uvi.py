@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Created: 2026-11-10
-# Updated: 2026-12-25
+# Updated: 2026-12-26
 # Author: David González López-Tercero <davidglt@dragonit.es>
 # SPDX-FileCopyrightText: 2026 David González López-Tercero <davidglt@dragonit.es>
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -34,7 +34,12 @@ from smile_orbit import parse_nssdc_orbit_cdf, select_nssdc_orbit_product
 from smile_orbit import fit_camera_for_video, normalize_uvi_frame
 from smile_orbit import parse_attitude_cdf, select_attitude_product
 from smile_orbit import OVERLAY_GROUPS, select_orbit_product
+from smile_orbit import earth_fixed_from_gse, position_for_video_frame
+from smile_orbit import video_frame_time
 from smile_sampling import DAY_SECONDS, parse_timestamp, select_samples
+from smile_caption import BULB_COLOURS, BULB_OUTLINES, BULB_WORDS
+from smile_caption import CaptionCache, STATE_UNKNOWN, agreement_record
+from smile_caption import ocr_engine, slot_caption_summaries, subsatellite_from_itrs
 
 
 BASE_URL = "https://emds.esac.esa.int/service"
@@ -48,7 +53,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "2.1.0"
+__version__ = "2.1.1"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -1644,6 +1649,9 @@ class VideoPlayerWidget(ttk.Frame):
         self._orbit_track = None
         self.on_orbit_loaded = None
         self.on_frame = None
+        self.on_captions_loaded = None
+        self._caption_summaries = []
+        self._caption_states = []
         self._updating_seek = False
 
         self.stage = tk.Frame(
@@ -1718,6 +1726,8 @@ class VideoPlayerWidget(ttk.Frame):
         """Read the video layout and its optional orbit track."""
         self._split = 0
         self._orbit_track = None
+        self._caption_summaries = []
+        self._caption_states = []
         sidecar = path.with_suffix(".json")
         if not sidecar.is_file():
             return
@@ -1743,6 +1753,11 @@ class VideoPlayerWidget(ttk.Frame):
                 self._orbit_track["camera_status"] = meta.get(
                     "camera_status", "Camera estimate: Download and Create Video again to fit."
                 )
+            self._caption_summaries = meta.get("captions") or []
+            self._caption_states = meta.get("caption_agreement") or []
+            notify = getattr(self, "on_captions_loaded", None)
+            if notify is not None:
+                notify(self._caption_summaries, self._caption_states)
         except (OSError, ValueError, KeyError, TypeError):
             self._split = 0
             self._orbit_track = None
@@ -1959,6 +1974,8 @@ class OrbitGlobeWidget(ttk.Frame):
         self._uvi_frame = None
         self._frame_index = 0
         self._frame_count = 0
+        self._caption_summaries = []
+        self._caption_states = []
         self._photo = None
         self._follow_satellite = tk.BooleanVar(value=False)
         self._experimental_projection = tk.BooleanVar(value=False)
@@ -1975,6 +1992,28 @@ class OrbitGlobeWidget(ttk.Frame):
             self, text="Experimental projection (unvalidated)",
             variable=self._experimental_projection, command=self._redraw,
         ).pack(fill=tk.X, pady=(0, 4))
+        caption_frame = ttk.Frame(self)
+        caption_frame.pack(fill=tk.X, pady=(0, 4))
+        self.caption_canvas = tk.Canvas(
+            caption_frame, width=24, height=24, highlightthickness=0,
+        )
+        self.caption_canvas.pack(side=tk.LEFT)
+        self._caption_bulb = self.caption_canvas.create_oval(
+            3, 3, 21, 21,
+            outline=BULB_OUTLINES[STATE_UNKNOWN],
+            fill=BULB_COLOURS[STATE_UNKNOWN],
+        )
+        self.caption_word = ttk.Label(
+            caption_frame,
+            text="CAPTION",
+            font=tkfont.Font(weight=tkfont.BOLD),
+        )
+        self.caption_word.pack(side=tk.LEFT, padx=(6, 0))
+        self.caption_detail = ttk.Label(
+            caption_frame, text="", wraplength=220, justify=tk.LEFT,
+        )
+        self.caption_detail.pack(side=tk.LEFT, padx=(6, 0))
+
         self.geolocation_intro = ttk.Label(
             self,
             text="Aurora is approximate, not geolocated. "
@@ -2029,6 +2068,51 @@ class OrbitGlobeWidget(ttk.Frame):
         self._frame_count = frame_count
         self._redraw()
 
+    def set_captions(self, summaries, states):
+        """Store per-frame caption summaries and agreement states."""
+        self._caption_summaries = list(summaries or [])
+        self._caption_states = list(states or [])
+        self._redraw()
+
+    def _caption_for_current(self):
+        index = self._frame_index
+        summary = (
+            self._caption_summaries[index]
+            if 0 <= index < len(self._caption_summaries) else None
+        )
+        state = (
+            self._caption_states[index]
+            if 0 <= index < len(self._caption_states) else None
+        )
+        return summary, state
+
+    def _update_caption_bar(self, summary, state):
+        if summary and summary.get("max_counts") is not None:
+            exposure = summary.get("exposure_seconds")
+            if exposure is not None:
+                text = "Exp={:g}s  Max Counts={}".format(
+                    exposure, summary["max_counts"]
+                )
+            else:
+                text = "Max Counts={}".format(summary["max_counts"])
+        elif summary:
+            text = "caption read, no numeric fields"
+        else:
+            text = "no caption for this frame"
+        if self.caption_detail.cget("text") != text:
+            self.caption_detail.configure(text=text)
+        state_name = (state or {}).get("state", STATE_UNKNOWN)
+        if state_name not in BULB_COLOURS:
+            state_name = STATE_UNKNOWN
+        self.caption_canvas.itemconfigure(
+            self._caption_bulb,
+            outline=BULB_OUTLINES[state_name],
+            fill=BULB_COLOURS[state_name],
+        )
+        word = BULB_WORDS[state_name]
+        if self.caption_word.cget("text") != word:
+            self.caption_word.configure(text=word)
+
     def _on_configure(self, event):
         wraplength = max(120, event.width - 12)
         self.geolocation_intro.configure(wraplength=wraplength)
@@ -2044,6 +2128,8 @@ class OrbitGlobeWidget(ttk.Frame):
         note = f"{mode} {status}"
         if self.geolocation_intro.cget("text") != note:
             self.geolocation_intro.configure(text=note)
+        summary, state = self._caption_for_current()
+        self._update_caption_bar(summary, state)
         width = max(160, self.canvas.winfo_width())
         height = max(160, self.canvas.winfo_height())
         image = render_orbit_scene(
@@ -2054,6 +2140,7 @@ class OrbitGlobeWidget(ttk.Frame):
             (width, height),
             follow_satellite=self._follow_satellite.get(),
             experimental_projection=self._experimental_projection.get(),
+            caption=summary,
             visible_parameters={
                 key for key, variable in self._visible_parameters.items()
                 if variable.get()
@@ -2404,6 +2491,7 @@ class SmileUviApp:
         main.add(right_column, weight=2)
         self.player.on_orbit_loaded = self.orbit.set_orbit
         self.player.on_frame = self.orbit.set_frame
+        self.player.on_captions_loaded = self.orbit.set_captions
 
         self._busy = False
         self.panel.refresh_catalog()
@@ -2801,6 +2889,57 @@ class SmileUviApp:
                         ),
                     )
 
+                caption_records = {}
+                try:
+                    caption_cache = CaptionCache(self.data.day_dir(day))
+                    caption_engine = ocr_engine()
+                    for frame_product in selected.values():
+                        frame_path = odir / frame_product["filename"]
+                        if valid_png(frame_path):
+                            caption_records[frame_product["filename"]] = (
+                                caption_cache.read(frame_path, engine=caption_engine)
+                            )
+                    caption_note = (
+                        f"Captions: {len(caption_records)} frames read"
+                    )
+                except Exception as caption_error:
+                    caption_note = f"Captions unavailable: {caption_error}"
+                self.root.after(
+                    0,
+                    lambda c=caption_note: self.panel.set_status(c),
+                )
+
+                caption_agreements = [None] * samples
+                if orbit_track is not None:
+                    try:
+                        for slot in range(samples):
+                            product = selected.get(slot)
+                            record = (
+                                caption_records.get(product["filename"])
+                                if product else None
+                            )
+                            if record is None:
+                                continue
+                            timestamp = video_frame_time(
+                                orbit_track, slot, samples
+                            )
+                            position = position_for_video_frame(
+                                orbit_track, slot, samples
+                            )
+                            if timestamp is None or position is None:
+                                continue
+                            rotation = np.asarray(
+                                earth_fixed_from_gse(timestamp), dtype=float
+                            ).reshape(3, 3)
+                            orbit_point = subsatellite_from_itrs(
+                                rotation @ np.asarray(position, dtype=float)
+                            )
+                            caption_agreements[slot] = agreement_record(
+                                record, orbit_point
+                            )
+                    except (OSError, RuntimeError, ValueError) as check_error:
+                        caption_note += f"; check failed: {check_error}"
+
                 fdir = self.data.frames_dir(day, samples)
                 fdir.mkdir(parents=True, exist_ok=True)
 
@@ -2967,6 +3106,11 @@ class SmileUviApp:
                         "frame_times": frame_times,
                         "frame_time_estimated": frame_time_estimated,
                         "source_agency": "CNSA/NSSDC" if source == SOURCE_CNSA else "ESA",
+                        "captions": slot_caption_summaries(
+                            selected, caption_records, samples,
+                        ),
+                        "caption_status": caption_note,
+                        "caption_agreement": caption_agreements,
                         "attitude_status": attitude_note,
                         "camera_model": camera_model,
                         "camera_status": camera_note,

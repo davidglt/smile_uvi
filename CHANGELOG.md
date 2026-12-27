@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Caption header parsing now tolerates the OCR misreading the printed
+  spaces as punctuation: a dot between the date and the time and a
+  dash before UT, both observed on real 2026-12-02 quick-looks.
 - The aurora detection no longer discards every row from 440 to the
   bottom of the frame: the caption is found by its printed colour and
   only its row bands are excluded, so the rest of the lower frame is

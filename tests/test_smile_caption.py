@@ -612,5 +612,47 @@ class TestAgreementArtifact(unittest.TestCase):
         self.assertEqual(artifact["state"], caption.STATE_UNKNOWN)
 
 
+class TestHeaderSeparatorTolerance(unittest.TestCase):
+    """The OCR misread header spaces as punctuation on real 2026-12-02
+    quick-looks: a dot between date and time, a dash before UT."""
+
+    bands = [
+        caption.CaptionBand(452, 461, 300),
+        caption.CaptionBand(472, 481, 300),
+        caption.CaptionBand(491, 502, 300),
+    ]
+    params = "ITEN Exp=3s 512x512 Max Counts=3380"
+    position = "SC Pos (J2000, X/Y/Z): 16615.3/-34447.2/104477.3 km"
+
+    def parse_header(self, header):
+        lines = [
+            [caption.CaptionLine(header, 0.9, 11, 253, 450, 464)],
+            [caption.CaptionLine(self.params, 0.9, 10, 303, 471, 484)],
+            [caption.CaptionLine(self.position, 0.9, 10, 387, 491, 505)],
+        ]
+        return caption.parse_caption_lines(lines, "frame.png", self.bands)
+
+    def test_dot_between_date_and_time_reads(self):
+        record = self.parse_header("SMILE UVI 2026-12-02.14:00:16 UT")
+        self.assertTrue(record.parse_ok)
+        self.assertEqual(
+            record.utc, datetime(2026, 12, 2, 14, 0, 16, tzinfo=timezone.utc)
+        )
+
+    def test_dash_before_ut_reads(self):
+        record = self.parse_header("SMILE UVI 2026-12-02 22:00:16-UT")
+        self.assertTrue(record.parse_ok)
+        self.assertEqual(
+            record.utc, datetime(2026, 12, 2, 22, 0, 16, tzinfo=timezone.utc)
+        )
+
+    def test_plain_header_still_reads(self):
+        record = self.parse_header("SMILE UVI 2026-12-02 13:00:16 UT")
+        self.assertTrue(record.parse_ok)
+        self.assertEqual(
+            record.utc, datetime(2026, 12, 2, 13, 0, 16, tzinfo=timezone.utc)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

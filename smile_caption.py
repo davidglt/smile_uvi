@@ -90,8 +90,13 @@ OCR_DIGIT_SUBSTITUTIONS = {
     "g": "9",
 }
 
+# Real quick-looks show the OCR misreading the printed header spaces as
+# punctuation: a dot between the date and the time, and a dash before UT
+# (both seen on 2026-12-02 frames).  Tolerate one punctuation mark where
+# the printed caption carries a space.
 HEADER_PATTERN = re.compile(
-    r"SMILE\s+UVI\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s*U[T7]",
+    r"SMILE\s+UVI\s*(\d{4}-\d{2}-\d{2})(?:\s+|[.,;_\-])(\d{2}:\d{2}:\d{2})"
+    r"[\s.,;_\-]{0,2}U[T7]",
 )
 PARAMETERS_PATTERN = re.compile(
     r"(?P<mode>[A-Za-z]{3,8})\s*Exp\s*[=:]?\s*(?P<exposure>[0-9OQDolIiBZg.]+)\s*[sS]"

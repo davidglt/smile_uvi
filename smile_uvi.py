@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Created: 2026-11-10
-# Updated: 2026-12-26
+# Updated: 2026-12-27
 # Author: David González López-Tercero <davidglt@dragonit.es>
 # SPDX-FileCopyrightText: 2026 David González López-Tercero <davidglt@dragonit.es>
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -34,11 +34,12 @@ from smile_orbit import parse_nssdc_orbit_cdf, select_nssdc_orbit_product
 from smile_orbit import fit_camera_for_video, normalize_uvi_frame
 from smile_orbit import parse_attitude_cdf, select_attitude_product
 from smile_orbit import OVERLAY_GROUPS, select_orbit_product
-from smile_orbit import earth_fixed_from_gse, position_for_video_frame
+from smile_orbit import earth_fixed_from_gse, position_at_seconds
 from smile_orbit import video_frame_time
 from smile_sampling import DAY_SECONDS, parse_timestamp, select_samples
 from smile_caption import BULB_COLOURS, BULB_OUTLINES, BULB_WORDS
-from smile_caption import CaptionCache, STATE_UNKNOWN, agreement_record
+from smile_caption import CaptionCache, CaptionRecord, STATE_UNKNOWN
+from smile_caption import agreement_record
 from smile_caption import ocr_engine, slot_caption_summaries, subsatellite_from_itrs
 
 
@@ -480,6 +481,49 @@ def _bind_scroll(widget):
 
     widget.bind("<Enter>", _on_enter)
     widget.bind("<Leave>", _on_leave)
+
+
+def caption_slot_agreements(orbit_track, selected, caption_records, samples,
+                            day_start):
+    """Precompute the caption-versus-orbit agreement of each video slot.
+
+    The caption prints the UTC of the position it prints, so when a
+    caption parses the orbit sample is taken at that printed instant:
+    the video-layout slot estimate can be tens of minutes away from the
+    real frame time, and a fast-moving spacecraft turns that into a
+    systematic false disagreement.  The estimate remains only as the
+    fallback for frames whose caption carries no usable UTC.  A slot
+    without a usable orbit sample stays ``None``, which the bulb shows
+    as grey.
+    """
+    agreements = [None] * samples
+    for slot in range(samples):
+        product = selected.get(slot)
+        record = (
+            caption_records.get(product["filename"])
+            if product else None
+        )
+        if record is None:
+            continue
+        parsed = CaptionRecord.from_dict(record)
+        timestamp = parsed.utc if parsed.parse_ok else None
+        if timestamp is None:
+            timestamp = video_frame_time(orbit_track, slot, samples)
+        if timestamp is None:
+            continue
+        position = position_at_seconds(
+            orbit_track, (timestamp - day_start).total_seconds()
+        )
+        if position is None:
+            continue
+        rotation = np.asarray(
+            earth_fixed_from_gse(timestamp), dtype=float
+        ).reshape(3, 3)
+        orbit_point = subsatellite_from_itrs(
+            rotation @ np.asarray(position, dtype=float)
+        )
+        agreements[slot] = agreement_record(record, orbit_point)
+    return agreements
 
 
 class SmileUviData:
@@ -2912,31 +2956,10 @@ class SmileUviApp:
                 caption_agreements = [None] * samples
                 if orbit_track is not None:
                     try:
-                        for slot in range(samples):
-                            product = selected.get(slot)
-                            record = (
-                                caption_records.get(product["filename"])
-                                if product else None
-                            )
-                            if record is None:
-                                continue
-                            timestamp = video_frame_time(
-                                orbit_track, slot, samples
-                            )
-                            position = position_for_video_frame(
-                                orbit_track, slot, samples
-                            )
-                            if timestamp is None or position is None:
-                                continue
-                            rotation = np.asarray(
-                                earth_fixed_from_gse(timestamp), dtype=float
-                            ).reshape(3, 3)
-                            orbit_point = subsatellite_from_itrs(
-                                rotation @ np.asarray(position, dtype=float)
-                            )
-                            caption_agreements[slot] = agreement_record(
-                                record, orbit_point
-                            )
+                        caption_agreements = caption_slot_agreements(
+                            orbit_track, selected, caption_records,
+                            samples, start,
+                        )
                     except (OSError, RuntimeError, ValueError) as check_error:
                         caption_note += f"; check failed: {check_error}"
 

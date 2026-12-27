@@ -342,13 +342,16 @@ def _video_frame_seconds(track, frame_index, frame_count):
     return fraction * ORBIT_DAY_SECONDS
 
 
-def position_for_video_frame(track: dict, frame_index: int, frame_count: int):
-    """Interpolate the GSE position corresponding to a video frame."""
+def position_at_seconds(track: dict, seconds: float):
+    """Interpolate the GSE position of the track at seconds from its day.
+
+    Seconds are measured from the start of the track's UTC day, the
+    same basis the track points use.
+    """
     points = track.get("points") or []
     if len(points) < 2:
         return None
 
-    seconds = _video_frame_seconds(track, frame_index, frame_count)
     times = [point[0] for point in points]
     if seconds < times[0] or seconds > times[-1]:
         return None
@@ -370,6 +373,12 @@ def position_for_video_frame(track: dict, frame_index: int, frame_count: int):
         before[index] + ratio * (after[index] - before[index])
         for index in range(1, 4)
     )
+
+
+def position_for_video_frame(track: dict, frame_index: int, frame_count: int):
+    """Interpolate the GSE position corresponding to a video frame."""
+    seconds = _video_frame_seconds(track, frame_index, frame_count)
+    return position_at_seconds(track, seconds)
 
 
 def attitude_for_video_frame(track, frame_index, frame_count):

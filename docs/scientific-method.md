@@ -105,8 +105,12 @@ twenty frames of 2026-12-01 it equals the NSSDC `MEAS-ORBIT` CDF
 `POSITION_J2000` within 0.1 km in 20/20 frames, and the sub-satellite
 point derived from the printed columns agrees with the app's GSE-to-ITRS
 chain within 0.002 to 0.0205 degrees (mean 0.0144 degrees, 29 samples).
-The bulb reports agreement between two independent products; it is not an
-accuracy certification of either one. The printed exposure moves the
+The bulb reports agreement between two independent products, sampled at
+the UTC the caption itself prints; the video-layout estimate is only
+the fallback for unparseable captions, because it can be tens of
+minutes away from the real frame time and a fast-moving spacecraft
+turns that offset into a false disagreement.  The bulb is not an
+accuracy certification of either product. The printed exposure moves the
 aurora display window; that is display scaling, not radiometry.
 
 ## Experimental fixed-camera model

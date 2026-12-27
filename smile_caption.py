@@ -629,7 +629,11 @@ def read_caption(
 
 
 CAPTION_CACHE_FILENAME = "caption.json"
-CAPTION_CACHE_VERSION = 1
+# Version 2: the header parser learned to tolerate punctuation where
+# the printed caption carries a space (fix e1f97eb), so records read by
+# the version 1 parser must be re-read once after the upgrade instead
+# of being reused with their unparsed headers.
+CAPTION_CACHE_VERSION = 2
 
 SUMMARY_FIELDS = (
     "utc",

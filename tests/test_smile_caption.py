@@ -1,5 +1,6 @@
 """Offline checks for the quick-look caption reader and its orbit comparison."""
 
+import json
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -548,6 +549,27 @@ class TestCaptionCache(unittest.TestCase):
             self.assertTrue(record["parse_ok"])
             reloaded = caption.CaptionCache(root)
             self.assertEqual(reloaded.record_for(path), record)
+
+    def test_old_cache_version_starts_empty(self):
+        with TemporaryDirectory() as tmp:
+            root, originals = self.day(tmp)
+            path = make_caption_image(originals / "frame.png")
+            caption.CaptionCache(root).read(
+                path, engine=StubEngine(self.frame_lines)
+            )
+            cache_file = root / "caption.json"
+            payload = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(
+                payload["version"], caption.CAPTION_CACHE_VERSION
+            )
+            payload["version"] = caption.CAPTION_CACHE_VERSION - 1
+            cache_file.write_text(json.dumps(payload), encoding="utf-8")
+            cache = caption.CaptionCache(root)
+            self.assertIsNone(cache.record_for(path))
+            record = cache.read(path, engine=StubEngine(self.frame_lines))
+            self.assertTrue(record["parse_ok"])
+            saved = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["version"], caption.CAPTION_CACHE_VERSION)
 
     def test_summary_exposes_only_the_small_fields(self):
         record = {

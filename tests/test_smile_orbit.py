@@ -19,10 +19,14 @@ from smile_uvi import (
     SOURCE_CNSA,
 )
 from smile_camera import _look_at, camera_pixels_to_earth, fit_fixed_camera
+from smile_caption import CAPTION_BAND_MARGIN, CAPTION_COLOUR
 from smile_orbit import (
     _camera_basis,
     _aurora_emission,
+    aurora_display_clip,
     _aurora_features,
+    AURORA_ROW_CUTOFF,
+    caption_row_exclusion,
     _earth_texture,
     _orbit_screen_points,
     _scene_geometry,
@@ -746,6 +750,43 @@ class TestOrbitRendering(unittest.TestCase):
         self.assertFalse(np.array_equal(morning, midday))
 
 
+class TestAuroraDisplayNormalization(unittest.TestCase):
+    def test_no_caption_keeps_the_fixed_window(self):
+        self.assertEqual(aurora_display_clip(None), (3.0, 16.0))
+        self.assertEqual(
+            aurora_display_clip({"max_counts": 6018}), (3.0, 16.0)
+        )
+
+    def test_exposure_moves_the_window(self):
+        floor, span = aurora_display_clip(
+            {"exposure_seconds": 2.0, "max_counts": 6018}
+        )
+        self.assertAlmostEqual(floor, 4.5)
+        self.assertAlmostEqual(span, 24.0)
+
+    def test_extreme_exposures_are_clamped(self):
+        floor, span = aurora_display_clip(
+            {"exposure_seconds": 100.0, "max_counts": 1}
+        )
+        self.assertAlmostEqual(floor, 0.75)
+        self.assertAlmostEqual(span, 4.0)
+        floor, span = aurora_display_clip(
+            {"exposure_seconds": 0.01, "max_counts": 1}
+        )
+        self.assertAlmostEqual(floor, 12.0)
+        self.assertAlmostEqual(span, 64.0)
+
+    def test_broken_caption_values_fall_back(self):
+        for caption_values in (
+            {"exposure_seconds": 0, "max_counts": 5},
+            {"exposure_seconds": None, "max_counts": None},
+            {"exposure_seconds": "x", "max_counts": 5},
+        ):
+            self.assertEqual(
+                aurora_display_clip(caption_values), (3.0, 16.0)
+            )
+
+
 class TestVideoPlayerOrbitSynchronization(unittest.TestCase):
     class FakeVideoCapture:
         def __init__(self):
@@ -1023,3 +1064,126 @@ class TestVideoPlayerLoadSequence(unittest.TestCase):
             self.assertEqual(events[2][1], {"from_": 0, "to": 4})
             self.assertEqual(events[3][1], 0)
             self.assertEqual(events[4][1], 0)
+
+
+class TestCaptionExclusion(unittest.TestCase):
+    """The caption colour mask replaces the historical row-440 cut."""
+
+    FIXTURE_DIR = Path("data/20261201/originals")
+    GOLDEN_ELLIPSES = {
+        "SMILE_UVI_QL_AURORA_20261201T000016_V01.png": (
+            333.161, 187.625, 96.302, 113.839, 3.976),
+        "SMILE_UVI_QL_AURORA_20261201T010016_V01.png": (
+            333.232, 185.839, 96.639, 114.426, 31.438),
+        "SMILE_UVI_QL_AURORA_20261201T020016_V01.png": (
+            157.915, 61.975, 59.503, 207.862, 64.947),
+        "SMILE_UVI_QL_AURORA_20261201T030016_V01.png": (
+            327.179, 181.939, 92.208, 113.454, 38.749),
+        "SMILE_UVI_QL_AURORA_20261201T040016_V01.png": (
+            322.745, 177.831, 94.996, 117.387, 62.304),
+        "SMILE_UVI_QL_AURORA_20261201T050016_V01.png": (
+            319.536, 173.811, 96.124, 122.720, 68.633),
+        "SMILE_UVI_QL_AURORA_20261201T060016_V01.png": (
+            320.260, 172.595, 108.712, 126.833, 71.573),
+        "SMILE_UVI_QL_AURORA_20261201T070016_V01.png": (
+            315.219, 163.877, 109.130, 132.490, 89.937),
+        "SMILE_UVI_QL_AURORA_20261201T080016_V01.png": (
+            302.900, 139.287, 77.110, 114.208, 79.090),
+        "SMILE_UVI_QL_AURORA_20261201T090016_V01.png": (
+            310.647, 107.528, 36.804, 81.362, 95.446),
+        "SMILE_UVI_QL_AURORA_20261201T100016_V01.png": (
+            232.338, 35.982, 52.420, 195.573, 84.320),
+        "SMILE_UVI_QL_AURORA_20261201T110020_V01.png": None,
+        "SMILE_UVI_QL_AURORA_20261201T120020_V01.png": None,
+        "SMILE_UVI_QL_AURORA_20261201T130020_V01.png": None,
+        "SMILE_UVI_QL_AURORA_20261201T140020_V01.png": None,
+        "SMILE_UVI_QL_AURORA_20261201T150020_V01.png": None,
+        "SMILE_UVI_QL_AURORA_20261201T160020_V01.png": None,
+        "SMILE_UVI_QL_AURORA_20261201T170021_V01.png": None,
+        "SMILE_UVI_QL_AURORA_20261201T180021_V01.png": None,
+        "SMILE_UVI_QL_AURORA_20261201T190021_V01.png": None,
+    }
+
+    @staticmethod
+    def _oval_frame():
+        frame = np.full((512, 512, 3), (20, 60, 100), dtype=np.uint8)
+        y, x = np.indices((512, 512))
+        tilt = np.radians(20)
+        dx, dy = x - 256, y - 220
+        oval_x = dx * np.cos(tilt) + dy * np.sin(tilt)
+        oval_y = -dx * np.sin(tilt) + dy * np.cos(tilt)
+        radius = np.sqrt((oval_x / 105.0) ** 2 + (oval_y / 30.0) ** 2)
+        frame[(radius > 0.85) & (radius < 1.05)] = (155, 200, 235)
+        return frame
+
+    @staticmethod
+    def _draw_caption(frame, top=452):
+        for band_top, band_height in ((top, 10), (top + 20, 13), (top + 39, 14)):
+            frame[band_top:band_top + band_height, 8:372:4] = CAPTION_COLOUR
+        return frame
+
+    def test_no_caption_falls_back_to_the_fixed_row_cut(self):
+        exclude = caption_row_exclusion(self._oval_frame())
+        expected = np.zeros(512, dtype=bool)
+        expected[AURORA_ROW_CUTOFF:] = True
+        np.testing.assert_array_equal(exclude, expected)
+
+    def test_caption_bands_are_excluded_widened_by_the_margin(self):
+        frame = self._draw_caption(self._oval_frame())
+        exclude = caption_row_exclusion(frame)
+        for row in (452, 472, 491):
+            self.assertTrue(exclude[row], "row %d lies in a caption band" % row)
+        self.assertTrue(exclude[452 - CAPTION_BAND_MARGIN])
+        self.assertTrue(exclude[504 + CAPTION_BAND_MARGIN])
+        for row in (AURORA_ROW_CUTOFF, 452 - CAPTION_BAND_MARGIN - 1, 511):
+            self.assertFalse(exclude[row], "row %d stays outside every band" % row)
+        self.assertEqual(
+            np.count_nonzero(exclude),
+            (504 + CAPTION_BAND_MARGIN) - (452 - CAPTION_BAND_MARGIN) + 1,
+        )
+
+    def test_ellipse_unchanged_when_caption_uses_its_historical_rows(self):
+        _, plain = _aurora_features(self._oval_frame())
+        _, captioned = _aurora_features(self._draw_caption(self._oval_frame()))
+        self.assertIsNotNone(plain)
+        self.assertIsNotNone(captioned)
+        for value_a, value_b in zip(plain[0] + plain[1], captioned[0] + captioned[1]):
+            self.assertAlmostEqual(float(value_a), float(value_b), delta=1.0)
+        drift = abs(plain[2] - captioned[2])
+        self.assertLess(min(drift, 180.0 - drift), 1.0)
+
+    def test_caption_oval_above_the_old_cut_is_not_auroral_contrast(self):
+        frame = self._oval_frame()
+        ring = Image.fromarray(frame)
+        ImageDraw.Draw(ring).ellipse(
+            (140, 285, 380, 375), outline=CAPTION_COLOUR, width=6
+        )
+        frame = np.asarray(ring)
+        exclude = caption_row_exclusion(frame)
+        self.assertTrue(exclude[285])
+        self.assertTrue(exclude[375])
+        _, ellipse = _aurora_features(frame)
+        self.assertIsNotNone(ellipse)
+        self.assertLess(abs(ellipse[0][1] - 220.0), 10.0)
+        self.assertLess(min(ellipse[1]), 90.0)
+
+    @unittest.skipUnless(
+        Path("data/20261201/originals").is_dir(),
+        "the stored UVI fixtures are not present",
+    )
+    def test_stored_frame_ellipses_are_unchanged_by_the_mask(self):
+        for name, expected in sorted(self.GOLDEN_ELLIPSES.items()):
+            frame = np.asarray(Image.open(self.FIXTURE_DIR / name).convert("RGB"))
+            _, ellipse = _aurora_features(frame)
+            with self.subTest(name=name):
+                if expected is None:
+                    self.assertIsNone(ellipse)
+                    continue
+                self.assertIsNotNone(ellipse)
+                (cx, cy), (axis_x, axis_y), angle = ellipse
+                self.assertAlmostEqual(cx, expected[0], delta=0.05)
+                self.assertAlmostEqual(cy, expected[1], delta=0.05)
+                self.assertAlmostEqual(axis_x, expected[2], delta=0.05)
+                self.assertAlmostEqual(axis_y, expected[3], delta=0.05)
+                drift = abs(angle - expected[4])
+                self.assertLess(min(drift, 180.0 - drift), 0.05)

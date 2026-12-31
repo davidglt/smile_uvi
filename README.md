@@ -1,6 +1,6 @@
 
 
-<!-- Updated: 2026-12-25 -->
+<!-- Updated: 2026-12-26 -->
 # SMILE UVI – Daily Sampler
 
 A desktop GUI tool that downloads daily Ultra-Violet Imager (UVI) quick-look
@@ -8,7 +8,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 2.1.0
+**Version:** 2.1.1
 
 ## Features
 
@@ -82,6 +82,15 @@ inspection.
 - **Help** dialog with the basic usage steps and the full scientific note
   (limitations, assumptions, calculations). The note no longer occupies the
   right panel, leaving the Earth and the orbit the space they need.
+- **Quick-look caption** read, at Download time, from the three orange
+  lines printed on each UVI frame: observation UTC, mode token, exposure,
+  image size, `Max Counts` and the spacecraft position in J2000. The
+  reading is cached in `caption.json` inside the day folder and summarised
+  into `frame_meta.json`, so playback and videos reuse it without re-running
+  OCR. **Exp** and **Max Counts** of the current frame are shown and move
+  the aurora display window; a traffic-light bulb in the orbit panel
+  reports whether the printed position agrees with the orbit products.
+  Issue #33.
 
 ## Requirements
 
@@ -94,6 +103,12 @@ inspection.
 | cdflib | ≥ 1.2 |
 | astropy | ≥ 5.3 |
 | scipy | ≥ 1.10 |
+| rapidocr-onnxruntime | ≥ 1.2.3 |
+
+`rapidocr-onnxruntime` reads the text printed on the quick-look images.
+Its installed footprint is about 285 MB and onnxruntime alone accounts for
+roughly 55 MB; the recognition models ship inside the wheel, so the OCR
+runs fully offline and downloads no model at run time.
 
 ## Installation
 

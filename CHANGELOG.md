@@ -1,4 +1,4 @@
-<!-- Updated: 2026-12-25 -->
+<!-- Updated: 2026-12-27 -->
 # Changelog
 
 All notable changes to this project will be documented in this file.
@@ -7,6 +7,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [2.1.1] - 2026-12-26
+
+### Added
+
+- The burned-in caption of each UVI quick-look frame is read once per
+  frame at Download time: observation UTC, mode token, exposure, image
+  size, `Max Counts` and the spacecraft position in J2000 (new module
+  `smile_caption.py`, with `rapidocr-onnxruntime` as a required
+  dependency). The reading is cached in `caption.json` inside the day
+  folder and summarised into `frame_meta.json`, so playback and videos
+  reuse it without re-running OCR. Issue #33.
+- A traffic-light bulb in the orbit panel, in the same visual style as
+  the archive status lights, reports whether the printed J2000 position
+  agrees with the orbit products at the printed caption UTC (falling
+  back to the video-layout estimate only when the caption did not
+  parse): green within 0.10
+  degrees and 0.5 percent of range, yellow with no caption band, red on
+  disagreement, grey when nothing was measured.
+- `Exp` and `Max Counts` of the current frame are shown on screen, and
+  the caption exposure moves the aurora display window. This is display
+  scaling, not radiometry.
+
+### Changed
+
+- Caption header parsing now tolerates the OCR misreading the printed
+  spaces as punctuation: a dot between the date and the time and a
+  dash before UT, both observed on real 2026-12-02 quick-looks.
+- The day caption cache moves to version 2, so records read by the
+  first 2.1.1 caption builds are re-read once after the upgrade
+  instead of being reused with their unparsed headers.
+- The aurora detection no longer discards every row from 440 to the
+  bottom of the frame: the caption is found by its printed colour and
+  only its row bands are excluded, so the rest of the lower frame is
+  usable again. A caption-less frame keeps the identical detection.
+  Issue #33.
 
 ## [2.1.0] - 2026-12-25
 

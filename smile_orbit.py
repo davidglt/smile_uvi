@@ -14,6 +14,8 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 from scipy.optimize import least_squares
 
 from smile_camera import camera_pixels_to_earth, fit_fixed_camera
+
+import smile_caption
 import astropy.units as u
 from astropy.coordinates import (
     CartesianRepresentation, GCRS, ITRS, GeocentricMeanEcliptic, get_sun,
@@ -340,13 +342,16 @@ def _video_frame_seconds(track, frame_index, frame_count):
     return fraction * ORBIT_DAY_SECONDS
 
 
-def position_for_video_frame(track: dict, frame_index: int, frame_count: int):
-    """Interpolate the GSE position corresponding to a video frame."""
+def position_at_seconds(track: dict, seconds: float):
+    """Interpolate the GSE position of the track at seconds from its day.
+
+    Seconds are measured from the start of the track's UTC day, the
+    same basis the track points use.
+    """
     points = track.get("points") or []
     if len(points) < 2:
         return None
 
-    seconds = _video_frame_seconds(track, frame_index, frame_count)
     times = [point[0] for point in points]
     if seconds < times[0] or seconds > times[-1]:
         return None
@@ -368,6 +373,12 @@ def position_for_video_frame(track: dict, frame_index: int, frame_count: int):
         before[index] + ratio * (after[index] - before[index])
         for index in range(1, 4)
     )
+
+
+def position_for_video_frame(track: dict, frame_index: int, frame_count: int):
+    """Interpolate the GSE position corresponding to a video frame."""
+    seconds = _video_frame_seconds(track, frame_index, frame_count)
+    return position_at_seconds(track, seconds)
 
 
 def attitude_for_video_frame(track, frame_index, frame_count):
@@ -536,7 +547,34 @@ def normalize_uvi_frame(uvi_frame):
     ))
 
 
-def _earth_limb_mask(gray, ellipse, contrast):
+AURORA_ROW_CUTOFF = 440
+
+
+def caption_row_exclusion(normalized_frame):
+    """Return the per-row exclusion map for the burned-in caption.
+
+    Rows grouped into caption bands by the caption colour mask are excluded
+    from aurora detection, each band widened by CAPTION_BAND_MARGIN.  This
+    replaces the historical constant that discarded every row from
+    AURORA_ROW_CUTOFF to the bottom of the frame.  When no caption band is
+    found the fallback reproduces that fixed cut exactly, so a caption-less
+    frame detects the identical ellipse (issue #33 criterion 8).
+    """
+    mask = smile_caption.caption_mask(normalized_frame)
+    bands = smile_caption.caption_bands(mask)
+    exclude = np.zeros(mask.shape[0], dtype=bool)
+    if not bands:
+        exclude[AURORA_ROW_CUTOFF:] = True
+        return exclude
+    margin = smile_caption.CAPTION_BAND_MARGIN
+    for band in bands:
+        top = max(0, band.top - margin)
+        bottom = min(mask.shape[0] - 1, band.bottom + margin)
+        exclude[top:bottom + 1] = True
+    return exclude
+
+
+def _earth_limb_mask(gray, ellipse, contrast, exclude_rows):
     """Mask a supported disk boundary only where it is well outside the oval."""
     mask = np.zeros(gray.shape, dtype=bool)
     smooth = cv2.GaussianBlur(gray, (0, 0), 3)
@@ -603,9 +641,12 @@ def _earth_limb_mask(gray, ellipse, contrast):
         cx, cy, r = fit.x
         inner_x, inner_y = cx + (r - 14) * cosine, cy + (r - 14) * sine
         outer_x, outer_y = cx + (r + 14) * cosine, cy + (r + 14) * sine
+        inner_row = np.clip(inner_y.astype(int), 0, gray.shape[0] - 1)
+        outer_row = np.clip(outer_y.astype(int), 0, gray.shape[0] - 1)
         visible = (
             (inner_x >= 0) & (inner_x < 512) & (outer_x >= 0) & (outer_x < 512)
-            & (inner_y >= 0) & (inner_y < 440) & (outer_y >= 0) & (outer_y < 440)
+            & (inner_y >= 0) & (inner_y < 512) & (outer_y >= 0) & (outer_y < 512)
+            & ~exclude_rows[inner_row] & ~exclude_rows[outer_row]
         )
         inside = cv2.remap(
             smooth, inner_x.astype(np.float32)[None, :],
@@ -632,7 +673,7 @@ def _earth_limb_mask(gray, ellipse, contrast):
         (contrast > 5).astype(np.uint8), cv2.MORPH_CLOSE,
         np.ones((3, 3), dtype=np.uint8),
     )
-    bright[440:] = 0
+    bright[exclude_rows] = 0
     _, labels, statistics, _ = cv2.connectedComponentsWithStats(bright, connectivity=8)
     seeded = np.unique(labels[mask & (bright > 0)])
     seeded = seeded[(seeded != 0) & (statistics[seeded, cv2.CC_STAT_AREA] >= 80)]
@@ -645,7 +686,44 @@ def _earth_limb_mask(gray, ellipse, contrast):
     oval_radius = np.sqrt((ellipse_x / (axis_x / 2)) ** 2 + (ellipse_y / (axis_y / 2)) ** 2)
     # This conservative distance proxy underestimates separation along the major axis.
     separation = np.abs(oval_radius - 1) * min(axis_x, axis_y) / 2
-    return mask & (separation > 20) & (y < 440)
+    return mask & (separation > 20) & ~exclude_rows[y]
+
+
+AURORA_CLIP_FLOOR = 3.0
+AURORA_CLIP_SPAN = 16.0
+AURORA_CLIP_CEILING = 0.9
+AURORA_EXPOSURE_REFERENCE_SECONDS = 3.0
+AURORA_EXPOSURE_FACTOR_MIN = 0.25
+AURORA_EXPOSURE_FACTOR_MAX = 4.0
+
+
+def aurora_display_clip(caption, floor=AURORA_CLIP_FLOOR, span=AURORA_CLIP_SPAN):
+    """Return the (floor, span) window that scales the aurora glow on screen.
+
+    The fixed window was tuned on raw quick-look counts.  When the caption
+    read gives the frame exposure and the peak counts, the window moves
+    with the exposure: quick-look counts accumulate linearly, so a 2 s
+    frame displays as bright as a 3 s one.  The peak counts gate the
+    adjustment (an unreadable caption keeps the fixed window) and are
+    shown to the user; the peak cannot itself be the divisor because the
+    quick-look PNG applies its own unknown stretch, so printed counts
+    such as 6018 do not map onto these 8-bit pixel values.  This is
+    display scaling, not radiometry.
+    """
+    exposure = (caption or {}).get("exposure_seconds")
+    max_counts = (caption or {}).get("max_counts")
+    try:
+        exposure = float(exposure)
+        max_counts = float(max_counts)
+    except (TypeError, ValueError):
+        return floor, span
+    if exposure <= 0.0 or max_counts <= 0.0:
+        return floor, span
+    factor = AURORA_EXPOSURE_REFERENCE_SECONDS / exposure
+    factor = min(
+        max(factor, AURORA_EXPOSURE_FACTOR_MIN), AURORA_EXPOSURE_FACTOR_MAX
+    )
+    return floor * factor, span * factor
 
 
 def _aurora_features(uvi_frame):
@@ -653,7 +731,9 @@ def _aurora_features(uvi_frame):
     if uvi_frame is None:
         return None, None
 
-    gray = cv2.cvtColor(normalize_uvi_frame(uvi_frame), cv2.COLOR_RGB2GRAY)
+    rgb = normalize_uvi_frame(uvi_frame)
+    exclude_rows = caption_row_exclusion(rgb)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     gray = cv2.medianBlur(gray, 5).astype(np.float32)
     # Remove the smooth planet/space background and suppress isolated stars.
     contrast = (
@@ -663,7 +743,7 @@ def _aurora_features(uvi_frame):
     candidates = []
     for threshold in (5, 3):
         mask = (contrast > threshold).astype(np.uint8) * 255
-        mask[440:] = 0
+        mask[exclude_rows] = 0
         mask = cv2.morphologyEx(
             mask, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8)
         )
@@ -698,11 +778,11 @@ def _aurora_features(uvi_frame):
         return contrast, None
 
     _, ellipse = max(candidates, key=lambda candidate: candidate[0])
-    contrast[_earth_limb_mask(gray, ellipse, contrast)] = 0
+    contrast[_earth_limb_mask(gray, ellipse, contrast, exclude_rows)] = 0
     return contrast, ellipse
 
 
-def _aurora_emission(uvi_frame, width, height, features=None):
+def _aurora_emission(uvi_frame, width, height, features=None, caption=None):
     """Isolate the quick-look oval and unwrap its signal around the north pole."""
     contrast, ellipse = features if features is not None else _aurora_features(uvi_frame)
     if ellipse is None:
@@ -729,7 +809,10 @@ def _aurora_emission(uvi_frame, width, height, features=None):
         np.clip((latitude - 58) / 4, 0, 1)
         * np.clip((82 - latitude) / 4, 0, 1)
     )
-    return np.clip((signal - 3) / 16, 0, 0.9) * polar_band
+    floor, span = aurora_display_clip(caption)
+    return np.clip(
+        (signal - floor) / span, 0, AURORA_CLIP_CEILING
+    ) * polar_band
 
 
 def fit_camera_for_video(track, frames):
@@ -757,7 +840,8 @@ def fit_camera_for_video(track, frames):
 
 
 def _estimated_aurora_emission(
-    uvi_frame, track, frame_index, frame_count, width, height, features=None
+    uvi_frame, track, frame_index, frame_count, width, height, features=None,
+    caption=None
 ):
     model = track.get("camera_model")
     position = position_for_video_frame(track, frame_index, frame_count)
@@ -768,6 +852,7 @@ def _estimated_aurora_emission(
     emission = np.zeros((height, width), dtype=np.float32)
     if ellipse is None:
         return emission
+    exclude_rows = caption_row_exclusion(normalize_uvi_frame(uvi_frame))
     (cx, cy), (axis_x, axis_y), angle = ellipse
     y, x = np.indices(contrast.shape)
     rotation = math.radians(angle)
@@ -775,7 +860,7 @@ def _estimated_aurora_emission(
     oval_x = dx * math.cos(rotation) + dy * math.sin(rotation)
     oval_y = -dx * math.sin(rotation) + dy * math.cos(rotation)
     radial = np.sqrt((oval_x / (axis_x / 2)) ** 2 + (oval_y / (axis_y / 2)) ** 2)
-    selected = (radial > 0.6) & (radial < 1.4) & (contrast > 3) & (y < 440)
+    selected = (radial > 0.6) & (radial < 1.4) & (contrast > 3) & ~exclude_rows[y]
     pixels = np.column_stack((x[selected], y[selected]))
     timestamp = video_frame_time(track, frame_index, frame_count)
     latitude, longitude, valid = camera_pixels_to_earth(
@@ -784,7 +869,10 @@ def _estimated_aurora_emission(
     valid &= latitude >= 50
     row = np.rint((90 - latitude[valid]) / 180 * (height - 1)).astype(int)
     column = np.rint((longitude[valid] + 180) / 360 * (width - 1)).astype(int)
-    intensity = np.clip((contrast[selected][valid] - 3) / 16, 0, 0.9)
+    floor, span = aurora_display_clip(caption)
+    intensity = np.clip(
+        (contrast[selected][valid] - floor) / span, 0, AURORA_CLIP_CEILING
+    )
     np.maximum.at(emission, (row, column), intensity)
     return np.maximum(emission, cv2.GaussianBlur(emission, (0, 0), 0.75))
 
@@ -1018,6 +1106,7 @@ def render_orbit_scene(
     follow_satellite: bool = False,
     visible_parameters=None,
     experimental_projection: bool = False,
+    caption=None,
 ) -> Image.Image:
     """Render a textured, illustrative Earth and the current orbit position."""
     width, height = max(160, size[0]), max(160, size[1])
@@ -1061,11 +1150,12 @@ def render_orbit_scene(
     globe_size = radius * 2 + 1
     estimated_emission = (
         _estimated_aurora_emission(
-            uvi_frame, track or {}, frame_index, frame_count, 720, 360, features
+            uvi_frame, track or {}, frame_index, frame_count, 720, 360,
+            features, caption=caption,
         ) if experimental_projection else None
     )
     aurora_emission = (
-        _aurora_emission(uvi_frame, 720, 360, features)
+        _aurora_emission(uvi_frame, 720, 360, features, caption=caption)
         if estimated_emission is None else estimated_emission
     )
     texture = _texture_with_aurora(uvi_frame, 720, 360, aurora_emission)

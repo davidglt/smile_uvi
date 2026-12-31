@@ -5,3 +5,4 @@ urllib3>=1.21.3
 cdflib>=1.2
 astropy>=5.3
 scipy>=1.10
+rapidocr-onnxruntime>=1.2.3

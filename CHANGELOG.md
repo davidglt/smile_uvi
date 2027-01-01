@@ -42,8 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `rapidocr-onnxruntime` is pinned to `==1.2.3` in `requirements.txt`.
   Later releases declare `Requires-Python <3.13`, so `pip` does not offer
-  them on Python 3.14.10, and 1.4.4 did not detect the `(nT)` units of the
-  fixture.
+  them on Python 3.14.10.
 
 ## [2.1.1] - 2026-12-26
 

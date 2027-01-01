@@ -121,7 +121,7 @@ runs fully offline and downloads no model at run time.
 
 Version 2.1.2 pins `rapidocr-onnxruntime==1.2.3` in `requirements.txt`: later
 releases declare `Requires-Python <3.13`, so `pip` does not offer them on
-Python 3.14, and 1.4.4 did not detect the `(nT)` units of the MAG fixture.
+Python 3.14. The OCR confidences documented here were measured with 1.2.3.
 
 ## Installation
 
@@ -322,9 +322,10 @@ A **yellow vertical cursor** advances across the graph as the video plays. It
 is locked to the plot's own time axis, not to the PNG edges:
 `gridline_columns()` finds the light-grey vertical gridlines inside the first
 panel, and `axis_calibration()` turns them into the pixel↔time mapping — on
-the NSSDC 24 h plot it finds 9 gridlines at columns 500, 887, 1275, 1663,
-2050, 2438, 2825, 3213, 3600, i.e. 8 intervals of 387.5 px = **3 h each**,
-24 h in total, matching the printed hour labels 00:00 … 00:00. A small yellow
+the NSSDC 24 h plot it finds 9 gridlines at columns 500, 888, 1275, 1663,
+2050, 2438, 2825, 3213, 3600, i.e. 8 intervals of 387.5 px on average (388 and
+387 px alternately) = **3 h each**, 24 h in total, matching the printed hour
+labels 00:00 … 00:00. A small yellow
 tick is drawn at every calibrated gridline so the axis can be checked against
 the printed labels; if the gridlines cannot be detected it falls back to the
 panel spines or the image edges. `mag_cursor_fraction()` maps the middle of

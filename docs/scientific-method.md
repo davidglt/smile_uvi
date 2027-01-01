@@ -140,8 +140,8 @@ Limits: the measurements are one plot of one day. The OCR confidences are
 0.94 for the window, 0.67 to 0.83 for the hour labels, 0.72 to 0.80 for the
 units and 0.69 to 0.82 for the y labels, so a mismatch may be an OCR error
 rather than a product error and is a prompt to inspect the plot, not a
-verdict. They were measured with `rapidocr-onnxruntime` 1.2.3; release 1.4.4
-did not detect the units.
+verdict. They were measured with `rapidocr-onnxruntime` 1.2.3, the pinned
+release.
 
 ## Experimental fixed-camera model
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Created: 2026-11-10
-# Updated: 2026-12-27
+# Updated: 2027-01-01
 # Author: David González López-Tercero <davidglt@dragonit.es>
 # SPDX-FileCopyrightText: 2026 David González López-Tercero <davidglt@dragonit.es>
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -41,6 +41,9 @@ from smile_caption import BULB_COLOURS, BULB_OUTLINES, BULB_WORDS
 from smile_caption import CaptionCache, CaptionRecord, STATE_UNKNOWN
 from smile_caption import agreement_record
 from smile_caption import ocr_engine, slot_caption_summaries, subsatellite_from_itrs
+from smile_caption import WINDOW_MISMATCH, compare_mag_window, mag_window_note, read_mag
+from smile_caption import STATE_DISAGREE, check_hour_axis, group_y_labels
+from smile_caption import mag_y_labels_note, panel_bands
 
 
 BASE_URL = "https://emds.esac.esa.int/service"
@@ -54,7 +57,7 @@ MAX_RECORDS = 100000
 FRAME_GAP = 5
 MAG_AXIS_SPINE_FRACTION = 0.5
 MAG_AXIS_HOURS_PER_TICK = 3.0
-__version__ = "2.1.1"
+__version__ = "2.1.2"
 
 # TAP service health probe
 TAP_PROBE_PATHS = ("/tap/capabilities", "/tap/tables")
@@ -416,6 +419,93 @@ def mag_axis_calibration_cached(path):
         else:
             _AXIS_CACHE.clear()
     return calibration
+
+
+# Printed MAG text (issue #34).  One OCR read costs about two seconds, so the
+# reading of each plot is kept per file (path and mtime, like the axis
+# calibration above) in its own bounded LRU.  The default of 20 readings is
+# ample: the app downloads one 24 h plot per day.
+DEFAULT_MAG_READ_CACHE_MAXSIZE = 20
+_MAG_READ_CACHE = OrderedDict()
+_MAG_READ_CACHE_LOCK = threading.RLock()
+MAG_READ_CACHE_MAXSIZE = DEFAULT_MAG_READ_CACHE_MAXSIZE
+
+
+def configure_mag_read_cache(maxsize=DEFAULT_MAG_READ_CACHE_MAXSIZE):
+    """Set the maximum MAG reading cache size and clear old entries."""
+    if maxsize is not None and maxsize < 0:
+        raise ValueError("maxsize must be zero or greater")
+    global MAG_READ_CACHE_MAXSIZE
+    with _MAG_READ_CACHE_LOCK:
+        MAG_READ_CACHE_MAXSIZE = maxsize
+        _MAG_READ_CACHE.clear()
+
+
+def mag_read_cache_maxsize_from_env():
+    """Return the cache limit requested by SMILE_UVI_MAG_READ_CACHE_SIZE."""
+    raw = os.environ.get("SMILE_UVI_MAG_READ_CACHE_SIZE")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAG_READ_CACHE_MAXSIZE
+    try:
+        maxsize = int(raw.strip())
+    except ValueError:
+        raise ValueError(
+            f"SMILE_UVI_MAG_READ_CACHE_SIZE must be an integer, got {raw!r}"
+        ) from None
+    if maxsize < 0:
+        raise ValueError(
+            "SMILE_UVI_MAG_READ_CACHE_SIZE must be zero or greater"
+        )
+    return maxsize
+
+
+def apply_mag_read_cache_env():
+    """Apply SMILE_UVI_MAG_READ_CACHE_SIZE, falling back to the default."""
+    try:
+        configure_mag_read_cache(mag_read_cache_maxsize_from_env())
+    except ValueError as cache_error:
+        print(
+            f"WARNING: {cache_error}; using "
+            f"{DEFAULT_MAG_READ_CACHE_MAXSIZE} entries.",
+            file=sys.stderr,
+        )
+        configure_mag_read_cache(DEFAULT_MAG_READ_CACHE_MAXSIZE)
+    return MAG_READ_CACHE_MAXSIZE
+
+
+apply_mag_read_cache_env()
+
+
+def mag_reading_cached(path, reader=None):
+    """Read the printed text of a MAG plot once per file.
+
+    The key is the path and its mtime, as for the axis calibration.  A failed
+    read is not cached, so the next call tries again.
+    """
+    path = Path(path)
+    try:
+        key = (str(path), path.stat().st_mtime_ns)
+    except OSError:
+        key = (str(path), 0)
+
+    with _MAG_READ_CACHE_LOCK:
+        reading = _MAG_READ_CACHE.pop(key, None)
+        if reading is not None:
+            _MAG_READ_CACHE[key] = reading
+            return reading
+
+    reading = (reader or read_mag)(path)
+
+    with _MAG_READ_CACHE_LOCK:
+        if MAG_READ_CACHE_MAXSIZE is None:
+            _MAG_READ_CACHE[key] = reading
+        elif MAG_READ_CACHE_MAXSIZE > 0:
+            _MAG_READ_CACHE[key] = reading
+            while len(_MAG_READ_CACHE) > MAG_READ_CACHE_MAXSIZE:
+                _MAG_READ_CACHE.popitem(last=False)
+        else:
+            _MAG_READ_CACHE.clear()
+    return reading
 
 
 def plan_layout(uvi_sizes, mag_size, max_images_height=2400,
@@ -916,6 +1006,66 @@ class SmileUviData:
             elif digits:
                 break
         return int(digits) if digits else -1
+
+    def check_mag_window(
+        self, product, image_path=None, reader=mag_reading_cached,
+    ):
+        """Compare the window assumed for a MAG product with what it prints.
+
+        The assumed window is the product begin_time and end_time (for an
+        NSSDC product a span rule, see nssdc_product).  It is compared with
+        the window in a two-hour file name and, when *image_path* is given,
+        with the window printed on the plot.  The result only reports: it
+        never changes the product times or the download, and an unreadable
+        image or a missing OCR package gives the state ``unknown``.
+        """
+        try:
+            begin = parse_timestamp(product["begin_time"])
+            end = parse_timestamp(product["end_time"])
+        except (KeyError, ValueError):
+            return None
+        reading = None
+        read_error = None
+        if image_path is not None:
+            try:
+                reading = reader(image_path)
+            except Exception as error:
+                read_error = str(error) or type(error).__name__
+        return compare_mag_window(
+            begin, end, reading, product.get("filename") or "",
+            read_error=read_error,
+        )
+
+    def check_mag_annotations(self, image_path, reader=mag_reading_cached):
+        """Cross-check the hour labels and group the y labels of a MAG plot.
+
+        Returns ``(axis_check, y_labels)``: the hour labels compared with the
+        gridline columns, and the y-axis labels grouped by panel band.  Both
+        only report.  The gridline calibration, the image and the plotted
+        numbers are never changed, and either result is ``None`` when the plot
+        or its text cannot be read.
+        """
+        try:
+            reading = reader(image_path)
+            with Image.open(image_path) as image:
+                array = np.asarray(image.convert("RGB"))
+        except Exception:
+            return None, None
+        axis_check = check_hour_axis(
+            reading.hour_labels, gridline_columns(array),
+            MAG_AXIS_HOURS_PER_TICK,
+        )
+        y_labels = group_y_labels(reading, panel_bands(array))
+        return axis_check, y_labels
+
+    def mag_window_mismatches(self, mag_products):
+        """Return (filename, detail) for products whose name disagrees."""
+        found = []
+        for product in mag_products:
+            window = self.check_mag_window(product)
+            if window is not None and window.state == WINDOW_MISMATCH:
+                found.append((product.get("filename", ""), window.detail))
+        return found
 
     def pick_mag_daily_product(self, mag_products):
         """Return the MAG product with the widest window (full-day plot).
@@ -2984,6 +3134,15 @@ class SmileUviApp:
                     mag_by_slot = {}
                     mag_note = f"MAG query failed: {mag_error}"
 
+                window_mismatches = self.data.mag_window_mismatches(
+                    mag_products
+                )
+                if window_mismatches:
+                    mag_note += (
+                        f", window mismatch in {len(window_mismatches)} "
+                        f"products: {window_mismatches[0][1]}"
+                    )
+
                 mag_daily = self.data.pick_mag_daily_product(
                     mag_products
                 )
@@ -2997,6 +3156,27 @@ class SmileUviApp:
                             f", full-day plot: "
                             f"{mag_daily['filename']}"
                         )
+                        mag_window = self.data.check_mag_window(
+                            mag_daily, mag_daily_image,
+                        )
+                        if mag_window is not None:
+                            mag_daily["mag_window"] = mag_window.to_dict()
+                            window_note = mag_window_note(mag_window)
+                            if window_note:
+                                mag_note += f", {window_note}"
+                        axis_check, y_labels = (
+                            self.data.check_mag_annotations(mag_daily_image)
+                        )
+                        if axis_check is not None:
+                            mag_daily["mag_axis_check"] = axis_check.to_dict()
+                            if axis_check.state == STATE_DISAGREE:
+                                mag_note += (
+                                    ", hour labels disagree with the "
+                                    f"gridlines: {axis_check.detail}"
+                                )
+                        if y_labels is not None:
+                            mag_daily["mag_y_labels"] = y_labels.to_dict()
+                            mag_note += f", {mag_y_labels_note(y_labels)}"
                     except Exception as image_error:
                         mag_note += f", plot failed: {image_error}"
 

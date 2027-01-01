@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Created: 2026-12-26
+# Updated: 2027-01-01
 # Author: David González López-Tercero <davidglt@dragonit.es>
 # SPDX-FileCopyrightText: 2026 David González López-Tercero <davidglt@dragonit.es>
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -883,3 +884,647 @@ def agreement_record(
     """Agreement state and detail for one cached caption record dict."""
     agreement = compare_caption(CaptionRecord.from_dict(record), orbit_point)
     return {"state": agreement.state, "detail": agreement.detail}
+
+
+# --- MAG quick-look printed text (issue #34) ---------------------------------
+
+# Reader defaults.  MAG_LINE_CONFIDENCE is the lowest OCR confidence a line
+# may have to be used (0.40, the floor CAPTION_LINE_CONFIDENCE also uses; the
+# lines measured on the 24 h fixture are 0.67 to 0.94).
+# MAG_YLABEL_MAX_WIDTH_FRACTION: a y-axis label ends within this fraction of
+# the image width from the left edge (0.15; measured labels end at 486 px of
+# 4000).  MAG_RECORD_DECIMALS: decimals kept when a reading is stored.
+MAG_LINE_CONFIDENCE = 0.40
+MAG_YLABEL_MAX_WIDTH_FRACTION = 0.15
+MAG_RECORD_DECIMALS = 3
+
+MAG_WINDOW_PATTERN = re.compile(
+    r"(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})"
+    r"\s*[-\u2013\u2014]\s*"
+    r"(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})"
+)
+MAG_HOUR_LABEL_PATTERN = re.compile(r"^\d{1,2}:\d{2}$")
+MAG_Y_LABEL_PATTERN = re.compile(r"^[-+]?\d+(?:\.\d+)?$")
+MAG_UNIT_LABEL = "(nt)"
+
+
+@dataclass(frozen=True)
+class MagReading:
+    """The printed text of one MAG quick-look plot, with its confidences."""
+
+    window_begin: Optional[datetime]
+    window_end: Optional[datetime]
+    window_confidence: Optional[float]
+    hour_labels: Tuple[CaptionLine, ...]
+    unit_labels: Tuple[CaptionLine, ...]
+    y_labels: Tuple[CaptionLine, ...]
+
+    @property
+    def window_found(self) -> bool:
+        return self.window_begin is not None and self.window_end is not None
+
+    def to_dict(self) -> Dict[str, Any]:
+        window = None
+        if self.window_found:
+            window = {
+                "begin": self.window_begin.isoformat(),
+                "end": self.window_end.isoformat(),
+                "confidence": round(
+                    self.window_confidence or 0.0, MAG_RECORD_DECIMALS
+                ),
+            }
+        return {
+            "window": window,
+            "hour_labels": [line.to_dict() for line in self.hour_labels],
+            "unit_labels": [line.to_dict() for line in self.unit_labels],
+            "y_labels": [line.to_dict() for line in self.y_labels],
+        }
+
+
+def _parse_mag_window(text: str) -> Optional[Tuple[datetime, datetime]]:
+    match = MAG_WINDOW_PATTERN.search(text)
+    if match is None:
+        return None
+    values = [int(value) for value in match.groups()]
+    half = len(values) // 2
+    try:
+        begin = datetime(*values[:half], tzinfo=timezone.utc)
+        end = datetime(*values[half:], tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    if end <= begin:
+        return None
+    return begin, end
+
+
+def parse_mag_lines(lines: Sequence[CaptionLine], image_width: int) -> MagReading:
+    """Sort OCR lines of a MAG plot into window, hour, unit and y labels.
+
+    Lines below ``MAG_LINE_CONFIDENCE`` are ignored.  A y-axis label is a
+    numeric line whose right edge lies within ``MAG_YLABEL_MAX_WIDTH_FRACTION``
+    of the image width.  Nothing here raises on unreadable text: a missing
+    piece is simply absent from the reading.
+    """
+    window = None
+    window_confidence = None
+    hours: List[CaptionLine] = []
+    units: List[CaptionLine] = []
+    y_labels: List[CaptionLine] = []
+    limit = float(image_width) * MAG_YLABEL_MAX_WIDTH_FRACTION
+    for line in lines:
+        if line.confidence < MAG_LINE_CONFIDENCE:
+            continue
+        text = tolerant_text(line.text.strip())
+        if window is None:
+            parsed = _parse_mag_window(text)
+            if parsed is not None:
+                window = parsed
+                window_confidence = line.confidence
+                continue
+        compact = text.replace(" ", "")
+        if compact.lower() == MAG_UNIT_LABEL:
+            units.append(line)
+        elif MAG_HOUR_LABEL_PATTERN.match(compact):
+            hours.append(line)
+        elif MAG_Y_LABEL_PATTERN.match(compact) and line.x_max <= limit:
+            y_labels.append(line)
+    hours.sort(key=lambda item: item.x_min)
+    units.sort(key=lambda item: item.y_min)
+    y_labels.sort(key=lambda item: item.y_min)
+    return MagReading(
+        window_begin=window[0] if window else None,
+        window_end=window[1] if window else None,
+        window_confidence=window_confidence,
+        hour_labels=tuple(hours),
+        unit_labels=tuple(units),
+        y_labels=tuple(y_labels),
+    )
+
+
+def read_mag(path: Path, engine: Optional[Any] = None) -> MagReading:
+    """Run OCR over a MAG quick-look PNG and return its printed text."""
+    with Image.open(path) as image:
+        array = np.asarray(image.convert("RGB"))
+    lines = ocr_lines(array, engine=engine)
+    return parse_mag_lines(lines, array.shape[1])
+
+
+# --- MAG printed window against the assumed coverage (issue #34) -------------
+
+# Two window ends agree when they differ by at most this many seconds (60;
+# the printed and the assumed window of the fixture differ by 0 s).
+MAG_WINDOW_TOLERANCE_SECONDS = 60.0
+WINDOW_MATCH = "match"
+WINDOW_MISMATCH = "mismatch"
+WINDOW_UNKNOWN = "unknown"
+MAG_WINDOW_STATES = (WINDOW_MATCH, WINDOW_MISMATCH, WINDOW_UNKNOWN)
+
+MAG_FILENAME_WINDOW_PATTERN = re.compile(
+    r"_(\d{8})T(\d{4})-(\d{8})T(\d{4})(?=[_.])"
+)
+MAG_FILENAME_TIME_FORMAT = "%Y%m%d%H%M"
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _format_window(begin: datetime, end: datetime) -> str:
+    stamp = "%Y-%m-%d %H:%M:%S"
+    return "%s to %s UTC" % (begin.strftime(stamp), end.strftime(stamp))
+
+
+def filename_window(name: str) -> Optional[Tuple[datetime, datetime]]:
+    """Coverage window written in a two-hour MAG quick-look file name.
+
+    ``SMILE_MAG_QL_02H_20261201T0200-20261201T0400_V02.png`` covers 02:00 to
+    04:00 UTC.  The 24 h names carry only a date, so they return ``None``.
+    """
+    match = MAG_FILENAME_WINDOW_PATTERN.search(name or "")
+    if match is None:
+        return None
+    begin_day, begin_clock, end_day, end_clock = match.groups()
+    try:
+        begin = datetime.strptime(begin_day + begin_clock, MAG_FILENAME_TIME_FORMAT)
+        end = datetime.strptime(end_day + end_clock, MAG_FILENAME_TIME_FORMAT)
+    except ValueError:
+        return None
+    begin = begin.replace(tzinfo=timezone.utc)
+    end = end.replace(tzinfo=timezone.utc)
+    if end <= begin:
+        return None
+    return begin, end
+
+
+@dataclass(frozen=True)
+class MagWindow:
+    """The coverage window the app assumes, beside the windows it can read.
+
+    ``state`` is ``match`` when every available source agrees with the assumed
+    window, ``mismatch`` when one differs, and ``unknown`` when no source could
+    be read.  The record only reports: it never changes a product time.
+    """
+
+    assumed_begin: datetime
+    assumed_end: datetime
+    printed_begin: Optional[datetime]
+    printed_end: Optional[datetime]
+    printed_confidence: Optional[float]
+    filename_begin: Optional[datetime]
+    filename_end: Optional[datetime]
+    state: str
+    detail: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        def span(begin, end, **extra):
+            if begin is None or end is None:
+                return None
+            result = {"begin": begin.isoformat(), "end": end.isoformat()}
+            result.update(extra)
+            return result
+
+        confidence = self.printed_confidence
+        return {
+            "assumed": span(self.assumed_begin, self.assumed_end),
+            "printed": span(
+                self.printed_begin,
+                self.printed_end,
+                confidence=(
+                    None
+                    if confidence is None
+                    else round(confidence, MAG_RECORD_DECIMALS)
+                ),
+            ),
+            "filename": span(self.filename_begin, self.filename_end),
+            "state": self.state,
+            "detail": self.detail,
+        }
+
+
+def compare_mag_window(
+    assumed_begin: datetime,
+    assumed_end: datetime,
+    reading: Optional[MagReading] = None,
+    filename: str = "",
+    tolerance_seconds: float = MAG_WINDOW_TOLERANCE_SECONDS,
+    read_error: Optional[str] = None,
+) -> MagWindow:
+    """Compare the assumed product window with the printed and file-name ones.
+
+    Each source that could be read is compared with the assumed window at both
+    ends, within ``tolerance_seconds``.  A naive datetime counts as UTC.
+    """
+    begin = _as_utc(assumed_begin)
+    end = _as_utc(assumed_end)
+    printed = None
+    if reading is not None and reading.window_found:
+        printed = (_as_utc(reading.window_begin), _as_utc(reading.window_end))
+    named = filename_window(filename)
+
+    confirmed: List[str] = []
+    differences: List[str] = []
+    for label, found in (("printed", printed), ("file name", named)):
+        if found is None:
+            continue
+        offset = max(
+            abs((found[0] - begin).total_seconds()),
+            abs((found[1] - end).total_seconds()),
+        )
+        if offset > tolerance_seconds:
+            differences.append(
+                "%s window %s differs from the assumed %s"
+                % (label, _format_window(*found), _format_window(begin, end))
+            )
+        else:
+            confirmed.append(label)
+
+    if differences:
+        state = WINDOW_MISMATCH
+        detail = "; ".join(differences)
+    elif confirmed:
+        state = WINDOW_MATCH
+        detail = "assumed window confirmed by the %s" % " and ".join(confirmed)
+    else:
+        state = WINDOW_UNKNOWN
+        detail = "no printed or file name window could be read"
+        if read_error:
+            detail += " (%s)" % read_error
+    return MagWindow(
+        assumed_begin=begin,
+        assumed_end=end,
+        printed_begin=printed[0] if printed else None,
+        printed_end=printed[1] if printed else None,
+        printed_confidence=reading.window_confidence if printed else None,
+        filename_begin=named[0] if named else None,
+        filename_end=named[1] if named else None,
+        state=state,
+        detail=detail,
+    )
+
+
+def mag_window_note(window: MagWindow) -> Optional[str]:
+    """Status-line text for a window check, or ``None`` when nothing was read."""
+    if window.state == WINDOW_MISMATCH:
+        return "window mismatch: " + window.detail
+    if window.state == WINDOW_MATCH:
+        return "window verified"
+    return None
+
+
+# --- MAG hour labels against the gridline calibration (issue #34) ------------
+
+# MAG_TICK_TOLERANCE_PX: largest allowed difference between a gap of hour
+# labels and the matching gridline gap (10 px; 2.0 px measured on the
+# fixture, where the gridline gap is 387.5 px).  MAG_HOURS_TOLERANCE: two
+# hour steps are equal within this many hours.  The last two are calendar
+# facts.
+MAG_TICK_TOLERANCE_PX = 10.0
+MAG_HOURS_TOLERANCE = 1e-6
+HOURS_PER_DAY = 24.0
+MINUTES_PER_HOUR = 60.0
+
+
+def _label_hours(text: str) -> Optional[float]:
+    compact = tolerant_text(text.strip()).replace(" ", "")
+    if not MAG_HOUR_LABEL_PATTERN.match(compact):
+        return None
+    hours, minutes = (int(part) for part in compact.split(":"))
+    if hours >= HOURS_PER_DAY or minutes >= MINUTES_PER_HOUR:
+        return None
+    return hours + minutes / MINUTES_PER_HOUR
+
+
+def _mean_spacing(positions: Sequence[float]) -> Optional[float]:
+    if len(positions) < 2:
+        return None
+    return (positions[-1] - positions[0]) / (len(positions) - 1)
+
+
+def infer_hours_per_tick(labels: Sequence[CaptionLine]) -> Optional[float]:
+    """Hours between neighbouring hour labels, or ``None`` when irregular.
+
+    The labels are taken left to right; a step past midnight wraps, so
+    ``21:00`` followed by ``00:00`` is three hours.
+    """
+    ordered = sorted(labels, key=lambda item: item.x_min)
+    values = [_label_hours(item.text) for item in ordered]
+    if len(values) < 2 or any(value is None for value in values):
+        return None
+    steps = [(b - a) % HOURS_PER_DAY for a, b in zip(values, values[1:])]
+    if max(steps) - min(steps) > MAG_HOURS_TOLERANCE:
+        return None
+    return steps[0]
+
+
+@dataclass(frozen=True)
+class HourAxisCheck:
+    """How the printed hour labels compare with the gridline calibration.
+
+    ``state`` is ``agree``, ``disagree`` or ``unknown``.  The check only
+    reports: the gridline calibration stays the one the app plots with.
+    """
+
+    label_count: int
+    tick_count: int
+    count_ok: bool
+    label_spacing_px: Optional[float]
+    tick_spacing_px: Optional[float]
+    max_spacing_difference_px: Optional[float]
+    spacing_ok: Optional[bool]
+    inferred_hours_per_tick: Optional[float]
+    hours_ok: Optional[bool]
+    state: str
+    detail: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        def rounded(value):
+            return None if value is None else round(value, MAG_RECORD_DECIMALS)
+
+        return {
+            "label_count": self.label_count,
+            "tick_count": self.tick_count,
+            "count_ok": self.count_ok,
+            "label_spacing_px": rounded(self.label_spacing_px),
+            "tick_spacing_px": rounded(self.tick_spacing_px),
+            "max_spacing_difference_px": rounded(self.max_spacing_difference_px),
+            "spacing_ok": self.spacing_ok,
+            "inferred_hours_per_tick": rounded(self.inferred_hours_per_tick),
+            "hours_ok": self.hours_ok,
+            "state": self.state,
+            "detail": self.detail,
+        }
+
+
+def check_hour_axis(
+    labels: Sequence[CaptionLine],
+    gridlines: Sequence[float],
+    expected_hours_per_tick: float,
+    tolerance_px: float = MAG_TICK_TOLERANCE_PX,
+) -> HourAxisCheck:
+    """Cross-check the hour labels with the gridline columns of a MAG plot.
+
+    Three rules: the label count equals the gridline count; each gap between
+    label centres equals the matching gridline gap within ``tolerance_px``;
+    and the labels step by ``expected_hours_per_tick`` hours.
+    """
+    ordered = sorted(labels, key=lambda item: item.x_min)
+    centres = [(item.x_min + item.x_max) / 2.0 for item in ordered]
+    ticks = sorted(float(column) for column in gridlines)
+    count_ok = len(centres) == len(ticks)
+    problems: List[str] = []
+    if not count_ok:
+        problems.append(
+            "%d hour labels but %d gridlines" % (len(centres), len(ticks))
+        )
+
+    max_difference = None
+    spacing_ok = None
+    if count_ok and len(ticks) >= 2:
+        gaps = [
+            abs((c2 - c1) - (t2 - t1))
+            for c1, c2, t1, t2 in zip(centres, centres[1:], ticks, ticks[1:])
+        ]
+        max_difference = max(gaps)
+        spacing_ok = max_difference <= tolerance_px
+        if not spacing_ok:
+            problems.append(
+                "label spacing differs from gridline spacing by up to %.1f px "
+                "(tolerance %.1f px)" % (max_difference, tolerance_px)
+            )
+
+    inferred = None
+    hours_ok = None
+    if len(ordered) >= 2:
+        inferred = infer_hours_per_tick(ordered)
+        hours_ok = (
+            inferred is not None
+            and abs(inferred - expected_hours_per_tick) <= MAG_HOURS_TOLERANCE
+        )
+        if inferred is None:
+            problems.append("hour labels do not step evenly")
+        elif not hours_ok:
+            problems.append(
+                "labels step %.4g h per tick, expected %.4g h"
+                % (inferred, expected_hours_per_tick)
+            )
+
+    if not ordered or not ticks:
+        state = STATE_UNKNOWN
+        detail = "no hour labels or no gridlines to compare"
+    elif problems:
+        state = STATE_DISAGREE
+        detail = "; ".join(problems)
+    else:
+        state = STATE_AGREE
+        detail = (
+            "%d hour labels match %d gridlines within %.1f px at %.4g h per tick"
+            % (len(ordered), len(ticks), tolerance_px, expected_hours_per_tick)
+        )
+    return HourAxisCheck(
+        label_count=len(ordered),
+        tick_count=len(ticks),
+        count_ok=count_ok,
+        label_spacing_px=_mean_spacing(centres),
+        tick_spacing_px=_mean_spacing(ticks),
+        max_spacing_difference_px=max_difference,
+        spacing_ok=spacing_ok,
+        inferred_hours_per_tick=inferred,
+        hours_ok=hours_ok,
+        state=state,
+        detail=detail,
+    )
+
+
+# --- MAG y-axis labels grouped by panel band (issue #34) ---------------------
+
+# Panel bands.  A pixel is dark below MAG_SPINE_DARK_LEVEL (130, as in
+# gridline_columns); a spine row is dark across more than
+# MAG_SPINE_ROW_FRACTION of the width (0.7, as there); rows closer than
+# MAG_SPINE_ROW_GAP form one spine (3 px).  A panel shorter than
+# MAG_PANEL_MIN_HEIGHT_PX is rejected (100 px; the fixture panels are
+# 337 px).  MAG_PANEL_LABEL_MARGIN_PX widens a band for tick labels that
+# straddle a spine (20 px; the fixture panels are 66 px apart).
+MAG_SPINE_DARK_LEVEL = 130
+MAG_SPINE_ROW_FRACTION = 0.7
+MAG_SPINE_ROW_GAP = 3
+MAG_PANEL_MIN_HEIGHT_PX = 100
+MAG_PANEL_LABEL_MARGIN_PX = 20
+RGB_CHANNELS = 3
+
+
+def panel_bands(array: np.ndarray) -> List[Tuple[int, int]]:
+    """Pixel rows ``(top, bottom)`` of each MAG panel, from its horizontal spines.
+
+    A spine is a run of rows that is dark across more than
+    ``MAG_SPINE_ROW_FRACTION`` of the width.  Each panel owns two spines, its
+    top and its bottom, so an odd count, or a panel shorter than
+    ``MAG_PANEL_MIN_HEIGHT_PX``, means the bands cannot be trusted and the
+    result is empty.
+    """
+    width = array.shape[1]
+    dark = array[:, :, :RGB_CHANNELS].max(axis=2) < MAG_SPINE_DARK_LEVEL
+    rows = np.flatnonzero(dark.sum(axis=1) > width * MAG_SPINE_ROW_FRACTION)
+    spines: List[List[int]] = []
+    for row in rows:
+        row = int(row)
+        if spines and row - spines[-1][1] <= MAG_SPINE_ROW_GAP:
+            spines[-1][1] = row
+        else:
+            spines.append([row, row])
+    if len(spines) < 2 or len(spines) % 2:
+        return []
+    bands = [
+        (spines[index][0], spines[index + 1][1])
+        for index in range(0, len(spines), 2)
+    ]
+    if any(bottom - top < MAG_PANEL_MIN_HEIGHT_PX for top, bottom in bands):
+        return []
+    return bands
+
+
+@dataclass(frozen=True)
+class MagPanelLabels:
+    """The printed y-axis text that falls inside one panel band."""
+
+    top: int
+    bottom: int
+    y_labels: Tuple[CaptionLine, ...]
+    unit_labels: Tuple[CaptionLine, ...]
+
+
+@dataclass(frozen=True)
+class MagYLabels:
+    """Y-axis value labels and unit labels grouped by panel band.
+
+    The record only annotates: values are never rescaled or converted.  When
+    the bands or the unit labels do not resolve cleanly, ``notes`` says why and
+    ``ambiguous`` is true; nothing is guessed.
+    """
+
+    panels: Tuple[MagPanelLabels, ...]
+    unassigned_y_labels: Tuple[CaptionLine, ...]
+    unassigned_unit_labels: Tuple[CaptionLine, ...]
+    notes: Tuple[str, ...]
+
+    @property
+    def ambiguous(self) -> bool:
+        return bool(self.notes)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "panels": [
+                {
+                    "top": panel.top,
+                    "bottom": panel.bottom,
+                    "y_labels": [line.to_dict() for line in panel.y_labels],
+                    "unit_labels": [line.to_dict() for line in panel.unit_labels],
+                }
+                for panel in self.panels
+            ],
+            "unassigned_y_labels": [
+                line.to_dict() for line in self.unassigned_y_labels
+            ],
+            "unassigned_unit_labels": [
+                line.to_dict() for line in self.unassigned_unit_labels
+            ],
+            "ambiguous": self.ambiguous,
+            "notes": list(self.notes),
+        }
+
+
+def _panel_index(
+    line: CaptionLine, bands: Sequence[Tuple[int, int]], margin_px: float
+) -> Optional[int]:
+    centre = (line.y_min + line.y_max) / 2.0
+    best: Optional[Tuple[float, int]] = None
+    for index, (top, bottom) in enumerate(bands):
+        if top - margin_px <= centre <= bottom + margin_px:
+            distance = abs(centre - (top + bottom) / 2.0)
+            if best is None or distance < best[0]:
+                best = (distance, index)
+    return None if best is None else best[1]
+
+
+def group_y_labels(
+    reading: MagReading,
+    bands: Sequence[Tuple[int, int]],
+    margin_px: float = MAG_PANEL_LABEL_MARGIN_PX,
+) -> MagYLabels:
+    """Group the y-axis value and unit labels of a reading by panel band.
+
+    A label belongs to the band whose span, widened by ``margin_px`` for the
+    tick labels that straddle a spine, contains its vertical centre; the
+    nearest band wins when spans overlap.  The number of unit labels is never
+    used to infer the number of panels.
+    """
+    y_by_panel: List[List[CaptionLine]] = [[] for _ in bands]
+    unit_by_panel: List[List[CaptionLine]] = [[] for _ in bands]
+    loose_y: List[CaptionLine] = []
+    loose_units: List[CaptionLine] = []
+    for source, targets, loose in (
+        (reading.y_labels, y_by_panel, loose_y),
+        (reading.unit_labels, unit_by_panel, loose_units),
+    ):
+        for line in source:
+            index = _panel_index(line, bands, margin_px)
+            if index is None:
+                loose.append(line)
+            else:
+                targets[index].append(line)
+
+    notes: List[str] = []
+    if not bands:
+        notes.append("panel bands could not be resolved from the spines")
+    if loose_y or loose_units:
+        notes.append(
+            "%d y labels and %d unit labels lie outside every panel"
+            % (len(loose_y), len(loose_units))
+        )
+    if bands:
+        units = sum(len(group) for group in unit_by_panel)
+        if units != len(bands):
+            missing = [
+                str(index + 1) for index, group in enumerate(unit_by_panel) if not group
+            ]
+            notes.append(
+                "%d unit labels for %d panels (no unit label in panel %s)"
+                % (units, len(bands), ", ".join(missing) or "none")
+            )
+        for index, group in enumerate(unit_by_panel):
+            if len(group) > 1:
+                notes.append(
+                    "panel %d has %d unit labels" % (index + 1, len(group))
+                )
+    panels = tuple(
+        MagPanelLabels(
+            top=top,
+            bottom=bottom,
+            y_labels=tuple(sorted(y_by_panel[index], key=lambda item: item.y_min)),
+            unit_labels=tuple(
+                sorted(unit_by_panel[index], key=lambda item: item.y_min)
+            ),
+        )
+        for index, (top, bottom) in enumerate(bands)
+    )
+    return MagYLabels(
+        panels=panels,
+        unassigned_y_labels=tuple(loose_y),
+        unassigned_unit_labels=tuple(loose_units),
+        notes=tuple(notes),
+    )
+
+
+def mag_y_labels_note(record: MagYLabels) -> str:
+    """Status-line text for the y-axis annotations of one MAG plot."""
+    labels = sum(len(panel.y_labels) for panel in record.panels)
+    units = sum(len(panel.unit_labels) for panel in record.panels)
+    text = "y axis: %d labels in %d panels, %d unit labels" % (
+        labels,
+        len(record.panels),
+        units,
+    )
+    if record.notes:
+        text += "; " + "; ".join(record.notes)
+    return text

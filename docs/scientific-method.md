@@ -1,3 +1,4 @@
+<!-- Updated: 2027-01-01 -->
 # Scientific status and reproducibility
 
 ## Scope
@@ -112,6 +113,35 @@ minutes away from the real frame time and a fast-moving spacecraft
 turns that offset into a false disagreement.  The bulb is not an
 accuracy certification of either product. The printed exposure moves the
 aurora display window; that is display scaling, not radiometry.
+
+## MAG printed text as a check
+
+The MAG quick-look prints its coverage window, its hour labels, the `(nT)`
+units of the panels and the y-axis values. The app reads them with the same
+OCR engine as the UVI caption, once per plot, and uses them only to check
+assumptions. No plotted number, calibration or download changes because of
+them, and the values are not rescaled or converted from nT.
+
+- Coverage window: the printed window is compared with the window assumed
+  from `quick_type` (24 h for `24H`, otherwise 2 h) and, for two-hour
+  products, with the window in the file name, within 60 s. On the fixture
+  of 2026-12-01 the printed window is identical to the assumed one.
+- Hour labels: their count, their spacing and the hours they step are
+  compared with the gridline calibration. On the fixture 9 labels match 9
+  gridlines, both spacings average 387.5 px, the largest gap difference is
+  2.0 px (tolerance 10 px) and the step is 3 h. The gridlines stay the
+  calibration.
+- Y labels: they are grouped by the panels found from the horizontal
+  spines. The fixture has 4 panels with 3, 2, 4 and 2 labels and only 3
+  `(nT)` units, so the panel count is not taken from the units and the
+  record keeps the ambiguity.
+
+Limits: the measurements are one plot of one day. The OCR confidences are
+0.94 for the window, 0.67 to 0.83 for the hour labels, 0.72 to 0.80 for the
+units and 0.69 to 0.82 for the y labels, so a mismatch may be an OCR error
+rather than a product error and is a prompt to inspect the plot, not a
+verdict. They were measured with `rapidocr-onnxruntime` 1.2.3; release 1.4.4
+did not detect the units.
 
 ## Experimental fixed-camera model
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Updated: 2026-12-25
+# Updated: 2027-01-01
 """Offline checks for the sampler's plot calibration, timeline and downloads."""
 
 import ast
@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw
 from urllib3 import HTTPResponse
 from urllib3.connectionpool import HTTPSConnectionPool
 
+import smile_caption
 import smile_uvi
 from smile_uvi import (
     DEFAULT_AXIS_CACHE_MAXSIZE, FRAME_GAP, NSSDC_LIST_URL, ControlPanel,
@@ -327,6 +328,327 @@ class TestMagQuickLookQuery(unittest.TestCase):
             ),
             47 / 48,
         )
+
+
+class TestMagReadCache(unittest.TestCase):
+    # One OCR read per plot file: the cache key is the path and its mtime.
+
+    ENV = "SMILE_UVI_MAG_READ_CACHE_SIZE"
+
+    def setUp(self):
+        self.addCleanup(smile_uvi.configure_mag_read_cache)
+        smile_uvi.configure_mag_read_cache()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def plot(self, name):
+        path = self.folder / name
+        path.write_bytes(b"plot")
+        return path
+
+    def reader(self):
+        return MagicMock(side_effect=lambda path: {"path": str(path)})
+
+    def test_a_file_is_read_once(self):
+        path, read = self.plot("a.png"), self.reader()
+        first = smile_uvi.mag_reading_cached(path, read)
+        second = smile_uvi.mag_reading_cached(path, read)
+        self.assertEqual(read.call_count, 1)
+        self.assertIs(first, second)
+
+    def test_a_changed_mtime_reads_again(self):
+        path, read = self.plot("a.png"), self.reader()
+        os.utime(path, ns=(10**9, 10**9))
+        smile_uvi.mag_reading_cached(path, read)
+        os.utime(path, ns=(2 * 10**9, 2 * 10**9))
+        smile_uvi.mag_reading_cached(path, read)
+        self.assertEqual(read.call_count, 2)
+
+    def test_the_limit_evicts_the_oldest_reading(self):
+        smile_uvi.configure_mag_read_cache(2)
+        a, b, c = (self.plot(name) for name in ("a.png", "b.png", "c.png"))
+        read = self.reader()
+        for path in (a, b, c):
+            smile_uvi.mag_reading_cached(path, read)
+        self.assertEqual(read.call_count, 3)
+        smile_uvi.mag_reading_cached(a, read)
+        self.assertEqual(read.call_count, 4)
+        smile_uvi.mag_reading_cached(c, read)
+        self.assertEqual(read.call_count, 4)
+
+    def test_recent_use_protects_a_reading(self):
+        smile_uvi.configure_mag_read_cache(2)
+        a, b, c = (self.plot(name) for name in ("a.png", "b.png", "c.png"))
+        read = self.reader()
+        for path in (a, b, a, c):
+            smile_uvi.mag_reading_cached(path, read)
+        self.assertEqual(read.call_count, 3)
+        smile_uvi.mag_reading_cached(a, read)
+        self.assertEqual(read.call_count, 3)
+        smile_uvi.mag_reading_cached(b, read)
+        self.assertEqual(read.call_count, 4)
+
+    def test_zero_caches_nothing(self):
+        smile_uvi.configure_mag_read_cache(0)
+        path, read = self.plot("a.png"), self.reader()
+        smile_uvi.mag_reading_cached(path, read)
+        smile_uvi.mag_reading_cached(path, read)
+        self.assertEqual(read.call_count, 2)
+
+    def test_none_keeps_every_reading(self):
+        smile_uvi.configure_mag_read_cache(None)
+        paths = [self.plot("%d.png" % index) for index in range(5)]
+        read = self.reader()
+        for _ in range(2):
+            for path in paths:
+                smile_uvi.mag_reading_cached(path, read)
+        self.assertEqual(read.call_count, 5)
+
+    def test_a_negative_limit_is_rejected(self):
+        with self.assertRaises(ValueError):
+            smile_uvi.configure_mag_read_cache(-1)
+
+    def test_a_failed_read_is_not_cached(self):
+        path = self.plot("a.png")
+        read = MagicMock(side_effect=[RuntimeError("no OCR"), "reading"])
+        with self.assertRaises(RuntimeError):
+            smile_uvi.mag_reading_cached(path, read)
+        self.assertEqual(smile_uvi.mag_reading_cached(path, read), "reading")
+        self.assertEqual(read.call_count, 2)
+
+    def test_environment_override(self):
+        default = smile_uvi.DEFAULT_MAG_READ_CACHE_MAXSIZE
+        with patch.dict(os.environ, {self.ENV: "3"}):
+            self.assertEqual(smile_uvi.mag_read_cache_maxsize_from_env(), 3)
+            self.assertEqual(smile_uvi.apply_mag_read_cache_env(), 3)
+        with patch.dict(os.environ):
+            os.environ.pop(self.ENV, None)
+            self.assertEqual(smile_uvi.mag_read_cache_maxsize_from_env(), default)
+        for bad in ("abc", "-1"):
+            with self.subTest(value=bad):
+                with patch.dict(os.environ, {self.ENV: bad}):
+                    with self.assertRaises(ValueError):
+                        smile_uvi.mag_read_cache_maxsize_from_env()
+                    with patch("sys.stderr", new_callable=io.StringIO) as err:
+                        self.assertEqual(smile_uvi.apply_mag_read_cache_env(), default)
+                    self.assertIn(self.ENV, err.getvalue())
+
+    def test_the_window_check_reads_a_plot_once(self):
+        path = self.plot("a.png")
+        reading = smile_caption.MagReading(
+            window_begin=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            window_end=datetime(2026, 12, 2, tzinfo=timezone.utc),
+            window_confidence=0.94,
+            hour_labels=(), unit_labels=(), y_labels=(),
+        )
+        product = {
+            "filename": "SMILE_MAG_QL_24H_20261201_V02.png",
+            "begin_time": "2026-12-01 00:00:00",
+            "end_time": "2026-12-02 00:00:00",
+        }
+        data = SmileUviData(Path("."))
+        with patch("smile_uvi.read_mag", return_value=reading) as read:
+            first = data.check_mag_window(product, path)
+            second = data.check_mag_window(product, path)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(first.state, smile_caption.WINDOW_MATCH)
+        self.assertEqual(second.state, smile_caption.WINDOW_MATCH)
+
+
+class TestMagAnnotationWiring(unittest.TestCase):
+    # Hour labels and y labels are reported; the plot calibration is not touched.
+
+    GRID = (100, 300, 500, 700, 900)
+
+    def setUp(self):
+        self.addCleanup(smile_uvi.configure_mag_read_cache)
+        smile_uvi.configure_mag_read_cache()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "plot.png"
+        image = Image.new("RGB", (1000, 700), "white")
+        draw = ImageDraw.Draw(image)
+        for row in (100, 300, 400, 600):
+            draw.line([(100, row), (900, row)], fill=(0, 0, 0))
+        for column in self.GRID:
+            draw.line([(column, 101), (column, 299)], fill=(200, 200, 200))
+        image.save(self.path)
+
+    def line(self, text, x0, x1, y0, y1):
+        return smile_caption.CaptionLine(text, 0.8, x0, x1, y0, y1)
+
+    def reading(self, hours=None):
+        hours = list(self.GRID) if hours is None else hours
+        labels = tuple(
+            self.line("%02d:00" % (3 * index), x - 40, x + 40, 620, 650)
+            for index, x in enumerate(hours)
+        )
+        return smile_caption.MagReading(
+            window_begin=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            window_end=datetime(2026, 12, 2, tzinfo=timezone.utc),
+            window_confidence=0.94,
+            hour_labels=labels,
+            unit_labels=(
+                self.line("(nT)", 20, 70, 180, 220),
+                self.line("(nT)", 20, 70, 480, 520),
+            ),
+            y_labels=(
+                self.line("1000", 20, 90, 150, 180),
+                self.line("-1000", 20, 90, 450, 480),
+            ),
+        )
+
+    def annotations(self, reading):
+        return SmileUviData(Path(".")).check_mag_annotations(
+            self.path, reader=MagicMock(return_value=reading),
+        )
+
+    def test_matching_labels_agree_and_panels_are_grouped(self):
+        axis_check, y_labels = self.annotations(self.reading())
+        self.assertEqual(axis_check.state, smile_caption.STATE_AGREE)
+        self.assertEqual((axis_check.label_count, axis_check.tick_count), (5, 5))
+        self.assertEqual(len(y_labels.panels), 2)
+        self.assertFalse(y_labels.ambiguous)
+        self.assertEqual([len(p.y_labels) for p in y_labels.panels], [1, 1])
+
+    def test_a_missing_label_is_reported_and_the_calibration_is_unchanged(self):
+        with Image.open(self.path) as image:
+            before = axis_calibration(image)
+        axis_check, _ = self.annotations(self.reading(hours=list(self.GRID[:-1])))
+        self.assertEqual(axis_check.state, smile_caption.STATE_DISAGREE)
+        self.assertIn("4 hour labels but 5 gridlines", axis_check.detail)
+        with Image.open(self.path) as image:
+            self.assertEqual(axis_calibration(image), before)
+        self.assertEqual(before["method"], "gridlines")
+
+    def test_an_unreadable_plot_gives_nothing(self):
+        failing = MagicMock(side_effect=RuntimeError("no OCR"))
+        data = SmileUviData(Path("."))
+        self.assertEqual(
+            data.check_mag_annotations(self.path, reader=failing), (None, None)
+        )
+        self.path.write_bytes(b"not a png")
+        self.assertEqual(
+            data.check_mag_annotations(
+                self.path, reader=MagicMock(return_value=self.reading())
+            ),
+            (None, None),
+        )
+
+    def test_window_and_annotation_checks_share_one_read(self):
+        product = {
+            "filename": "SMILE_MAG_QL_24H_20261201_V02.png",
+            "begin_time": "2026-12-01 00:00:00",
+            "end_time": "2026-12-02 00:00:00",
+        }
+        data = SmileUviData(Path("."))
+        with patch("smile_uvi.read_mag", return_value=self.reading()) as read:
+            window = data.check_mag_window(product, self.path)
+            axis_check, y_labels = data.check_mag_annotations(self.path)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(window.state, smile_caption.WINDOW_MATCH)
+        self.assertEqual(axis_check.state, smile_caption.STATE_AGREE)
+        self.assertEqual(len(y_labels.panels), 2)
+
+
+class TestMagWindowWiring(unittest.TestCase):
+    # The window check only reports; it must never alter a product.
+
+    DAY_BEGIN = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    DAY_END = datetime(2026, 12, 2, tzinfo=timezone.utc)
+    NAME_24H = "SMILE_MAG_QL_24H_20261201_V02.png"
+    NAME_02H = "SMILE_MAG_QL_02H_20261201T0200-20261201T0400_V02.png"
+
+    def product(self, filename=NAME_24H, begin="2026-12-01 00:00:00",
+                end="2026-12-02 00:00:00"):
+        return {
+            "filename": filename,
+            "begin_time": begin,
+            "end_time": end,
+            "processing_level_name": "24H",
+            "item_version": "V02",
+            "filesize": 1,
+        }
+
+    def reader(self, begin, end):
+        reading = smile_caption.MagReading(
+            window_begin=begin, window_end=end, window_confidence=0.94,
+            hour_labels=(), unit_labels=(), y_labels=(),
+        )
+        return MagicMock(return_value=reading)
+
+    def test_matching_printed_window_is_verified(self):
+        read = self.reader(self.DAY_BEGIN, self.DAY_END)
+        window = SmileUviData(Path(".")).check_mag_window(
+            self.product(), Path("plot.png"), reader=read,
+        )
+        self.assertEqual(window.state, smile_caption.WINDOW_MATCH)
+        self.assertEqual(smile_caption.mag_window_note(window),
+                         "window verified")
+        read.assert_called_once_with(Path("plot.png"))
+
+    def test_mismatching_printed_window_is_reported(self):
+        read = self.reader(
+            self.DAY_BEGIN + timedelta(days=1), self.DAY_END + timedelta(days=1),
+        )
+        window = SmileUviData(Path(".")).check_mag_window(
+            self.product(), Path("plot.png"), reader=read,
+        )
+        self.assertEqual(window.state, smile_caption.WINDOW_MISMATCH)
+        self.assertTrue(
+            smile_caption.mag_window_note(window).startswith("window mismatch")
+        )
+
+    def test_check_never_changes_the_product(self):
+        product = self.product()
+        before = dict(product)
+        SmileUviData(Path(".")).check_mag_window(
+            product, Path("plot.png"),
+            reader=self.reader(self.DAY_BEGIN, self.DAY_END + timedelta(days=1)),
+        )
+        self.assertEqual(product, before)
+
+    def test_unreadable_image_gives_unknown_without_raising(self):
+        read = MagicMock(side_effect=RuntimeError("OCR package is absent"))
+        window = SmileUviData(Path(".")).check_mag_window(
+            self.product(), Path("plot.png"), reader=read,
+        )
+        self.assertEqual(window.state, smile_caption.WINDOW_UNKNOWN)
+        self.assertIn("OCR package is absent", window.detail)
+
+    def test_no_image_means_the_reader_is_not_called(self):
+        read = self.reader(self.DAY_BEGIN, self.DAY_END)
+        window = SmileUviData(Path(".")).check_mag_window(
+            self.product(), reader=read,
+        )
+        read.assert_not_called()
+        self.assertEqual(window.state, smile_caption.WINDOW_UNKNOWN)
+
+    def test_product_without_times_is_skipped(self):
+        data = SmileUviData(Path("."))
+        self.assertIsNone(data.check_mag_window({"filename": self.NAME_24H}))
+        self.assertIsNone(data.check_mag_window(
+            self.product(begin="not a time")
+        ))
+
+    def test_nssdc_records_are_checked_against_their_file_names(self):
+        data = SmileUviData(Path("."))
+        good = data.nssdc_product({
+            "file_name": self.NAME_02H, "file_path": "/p/" + self.NAME_02H,
+            "data_time": "2026-12-01 02:00:00", "quick_type": "02H",
+            "file_version": "V02",
+        })
+        shifted = data.nssdc_product({
+            "file_name": self.NAME_02H, "file_path": "/p/" + self.NAME_02H,
+            "data_time": "2026-12-01 04:00:00", "quick_type": "02H",
+            "file_version": "V02",
+        })
+        self.assertEqual(data.mag_window_mismatches([good]), [])
+        found = data.mag_window_mismatches([good, shifted])
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0][0], self.NAME_02H)
+        self.assertIn("file name window", found[0][1])
 
 
 class TestMagDailyProductTieBreak(unittest.TestCase):

@@ -1,4 +1,4 @@
-<!-- Updated: 2026-12-27 -->
+<!-- Updated: 2027-01-01 -->
 # Changelog
 
 All notable changes to this project will be documented in this file.
@@ -7,6 +7,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [2.1.2] - 2027-01-01
+
+### Added
+
+- The printed text of the 24 h MAG quick-look is read with the same OCR
+  path as the UVI caption (`read_mag()` in `smile_caption.py`): the
+  printed coverage window, the hour labels with their x positions, the
+  `(nT)` units and the y-axis value labels, each with its OCR confidence.
+  On the local fixture `SMILE_MAG_QL_24H_20261201_V02.png` it reads 26
+  lines: window 0.94, 9 hour labels 0.67 to 0.83, 3 units 0.72 to 0.80,
+  11 y labels 0.69 to 0.82. Issue #34.
+- A `mag_window` record keeps the printed window beside the assumed one
+  (the begin and end written by `nssdc_product` from `quick_type`) and
+  beside the window written in two-hour file names. A mismatch beyond
+  60 s is reported in the panel status and never changes the download.
+  On the fixture the printed and assumed windows are identical.
+- The hour labels are cross-checked against the gridline calibration:
+  label count, label spacing within 10 px and 3 h per tick. On the
+  fixture 9 labels match 9 gridlines, both spacings average 387.5 px and
+  the largest gap difference is 2.0 px. The result is reported and never
+  replaces the gridline calibration.
+- A `mag_y_labels` record groups the y-axis labels and the `(nT)` units by
+  panel band, found from the panel spines. The fixture has 4 panels with
+  3, 2, 4 and 2 labels but only 3 units, so the panel count is not
+  inferred from the units and the record notes the ambiguity. Values are
+  not rescaled or converted.
+- The reading of each MAG plot is cached per file (path and mtime) in its
+  own LRU, 20 readings by default, overridable with
+  `SMILE_UVI_MAG_READ_CACHE_SIZE`.
+
+### Changed
+
+- `rapidocr-onnxruntime` is pinned to `==1.2.3` in `requirements.txt`.
+  Later releases declare `Requires-Python <3.13`, so `pip` does not offer
+  them on Python 3.14.10.
 
 ## [2.1.1] - 2026-12-26
 

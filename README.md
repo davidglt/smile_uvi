@@ -1,6 +1,6 @@
 
 
-<!-- Updated: 2026-12-26 -->
+<!-- Updated: 2027-01-01 -->
 # SMILE UVI – Daily Sampler
 
 A desktop GUI tool that downloads daily Ultra-Violet Imager (UVI) quick-look
@@ -8,7 +8,7 @@ PNG frames from the ESA SMILE mission archive, stacks them with the MAG
 magnetometer daily plot, and produces a short MP4 video for quick visual
 inspection.
 
-**Version:** 2.1.1
+**Version:** 2.1.2
 
 ## Features
 
@@ -91,6 +91,15 @@ inspection.
   the aurora display window; a traffic-light bulb in the orbit panel
   reports whether the printed position agrees with the orbit products.
   Issue #33.
+- **MAG printed text** read once per 24 h plot at Download time with the
+  same OCR as the caption: the printed coverage window, the hour labels
+  with their x positions, the `(nT)` units and the y-axis value labels, each
+  with its OCR confidence. The printed window is compared with the window
+  the app assumes (for an NSSDC product 24 h for `24H`, otherwise 2 h) and
+  with the window written in two-hour file names; a mismatch is reported
+  in the status line and never changes what is downloaded or plotted. The
+  hour labels are cross-checked against the gridline calibration and the
+  y labels are grouped by panel; both are only reported. Issue #34.
 
 ## Requirements
 
@@ -103,12 +112,16 @@ inspection.
 | cdflib | ≥ 1.2 |
 | astropy | ≥ 5.3 |
 | scipy | ≥ 1.10 |
-| rapidocr-onnxruntime | ≥ 1.2.3 |
+| rapidocr-onnxruntime | == 1.2.3 |
 
 `rapidocr-onnxruntime` reads the text printed on the quick-look images.
 Its installed footprint is about 285 MB and onnxruntime alone accounts for
 roughly 55 MB; the recognition models ship inside the wheel, so the OCR
 runs fully offline and downloads no model at run time.
+
+Version 2.1.2 pins `rapidocr-onnxruntime==1.2.3` in `requirements.txt`: later
+releases declare `Requires-Python <3.13`, so `pip` does not offer them on
+Python 3.14. The OCR confidences documented here were measured with 1.2.3.
 
 ## Installation
 
@@ -215,6 +228,12 @@ The MAG axis-calibration cache holds at most 50 entries by default. Set
 with `0` disabling the cache; an invalid value falls back to 50 and reports a
 warning on stderr.
 
+The printed-text reading of each MAG plot is cached per file (path and
+modification time) and holds at most 20 readings by default. Set
+`SMILE_UVI_MAG_READ_CACHE_SIZE` to a non-negative integer to change that
+limit, with `0` disabling the cache; an invalid value falls back to 20 and
+reports a warning on stderr.
+
 Orbit files are fetched from the [ESA SMILE auxiliary orbit archive](https://www.cosmos.esa.int/en/web/smile/orbit-attitude-and-auxiliary-files).
 Continent outlines use [Natural Earth 1:110m land data](https://github.com/martynafford/natural-earth-geojson), released under CC0.
 The visualization compresses orbital distances for legibility and does not
@@ -303,13 +322,26 @@ A **yellow vertical cursor** advances across the graph as the video plays. It
 is locked to the plot's own time axis, not to the PNG edges:
 `gridline_columns()` finds the light-grey vertical gridlines inside the first
 panel, and `axis_calibration()` turns them into the pixel↔time mapping — on
-the NSSDC 24 h plot it finds 9 gridlines at columns 500, 887, 1275, 1663,
-2050, 2438, 2825, 3213, 3600, i.e. 8 intervals of 387.5 px = **3 h each**,
-24 h in total, matching the printed hour labels 00:00 … 00:00. A small yellow
+the NSSDC 24 h plot it finds 9 gridlines at columns 500, 888, 1275, 1663,
+2050, 2438, 2825, 3213, 3600, i.e. 8 intervals of 387.5 px on average (388 and
+387 px alternately) = **3 h each**, 24 h in total, matching the printed hour
+labels 00:00 … 00:00. A small yellow
 tick is drawn at every calibrated gridline so the axis can be checked against
 the printed labels; if the gridlines cannot be detected it falls back to the
 panel spines or the image edges. `mag_cursor_fraction()` maps the middle of
 each UVI slot onto that axis, so the cursor lands on the hour it represents.
+
+The printed text is a check, never a calibration: the gridline mapping above
+is what the cursor uses. On the local 24 h fixture of 2026-12-01
+(`SMILE_MAG_QL_24H_20261201_V02.png`) OCR reads 26 lines. The printed window
+`2026-12-01 00:00:00-2026-12-02 00:00:00 UTC` (confidence 0.94) equals the
+assumed one. The 9 hour labels (0.67 to 0.83) match the 9 gridlines: both
+spacings average 387.5 px, the largest gap difference is 2.0 px against a
+10 px tolerance, and the labels step 3 h per tick. The 11 y-axis labels
+(0.69 to 0.82) fall into 4 panels found from the spines, with 3, 2, 4 and 2
+labels, but only 3 `(nT)` units (0.72 to 0.80) are read, so the unit count is
+not used to infer the panels and the record notes that panel 1 has no unit.
+This is one plot of one day, present only where the data folder holds it.
 
 There are no captions in the frames or in the player: each image carries its
 own header (the UVI PNG its observation time and SC position, the MAG plot its
